@@ -10,6 +10,13 @@ from variables.ether.icmp     import ping
 from variables.ether.ports    import ports
 from variables.nodeinfo.hostname import get_hostname
 from variables.nodeinfo.os    import os_detect
+from variables.utils.dataset  import JsonlWriter
+
+try:
+    import netifaces
+    HAS_NETIFACES = True
+except Exception:
+    HAS_NETIFACES = False
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -22,6 +29,12 @@ class NetScan:
         self.scan_range = ""
         self._lock      = threading.Lock()
         self.log_path   = BASE_DIR / "logs" / "netscan.log"
+        self.writer     = JsonlWriter("netscan")
+
+        self.ifaces:      list[str] = []
+        self._iface_meta: dict      = {}
+        self.selected_iface         = None
+        self._scan_base             = None
 
     def _scan_host(self, ip: str):
         if not ping(ip):
@@ -36,8 +49,53 @@ class NetScan:
         }
         with self._lock:
             self.results.append(entry)
+        self.writer.write({
+            "ip":       entry["ip"],
+            "hostname": entry["hostname"],
+            "ports":    entry["ports"],
+            "os":       entry["os"],
+        })
+
+    def refresh_interfaces(self):
+        names, meta = [], {}
+        if HAS_NETIFACES:
+            try:
+                for name in netifaces.interfaces():
+                    try:
+                        addrs = netifaces.ifaddresses(name).get(netifaces.AF_INET, [])
+                    except Exception:
+                        continue
+                    for a in addrs:
+                        ip = a.get("addr", "")
+                        if not ip or ip.startswith("127."):
+                            continue
+                        base  = ip.rsplit(".", 1)[0] + "."
+                        label = f"{name}  {ip}"
+                        names.append(label)
+                        meta[label] = {"iface": name, "ip": ip, "base": base}
+                        break
+            except Exception:
+                pass
+        self.ifaces      = names
+        self._iface_meta = meta
+        return names
+
+    def set_interface(self, choice: str):
+        choice              = (choice or "").strip()
+        self.selected_iface = choice or None
+        meta                = self._iface_meta.get(choice)
+        if meta:
+            self._scan_base = meta["base"]
+        elif choice:
+            raw   = choice.split("/")[0].strip()
+            parts = [p for p in raw.split(".") if p != ""]
+            self._scan_base = ".".join(parts[:3]) + "." if len(parts) >= 3 else None
+        else:
+            self._scan_base = None
 
     def _resolve_base(self, subnet: str) -> str:
+        if self._scan_base:
+            return self._scan_base
         if subnet:
             base = subnet
         else:
@@ -59,6 +117,7 @@ class NetScan:
         self.scanning  = True
 
         def _worker():
+            self.writer.start_run("scan")
             base            = self._resolve_base(subnet)
             self.scan_range = base + "0/24"
 

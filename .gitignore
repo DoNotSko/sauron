@@ -9,6 +9,10 @@ reports/
 *.log
 log/
 
+# Module datasets
+database/
+IP Scans/
+
 # Virtual environments
 .venv/
 venv/

@@ -6,12 +6,15 @@ class ICMP:
 
     def ping(self, ip: str) -> bool:
         try:
-            flag = "-n" if sys.platform == "win32" else "-c"
+            if sys.platform == "win32":
+                cmd = ["ping", "-n", "1", "-w", "1000", ip]
+            else:
+                cmd = ["ping", "-c", "1", "-W", "1", ip]
             r = subprocess.run(
-                ["ping", "a", flag, "1", "-W", "1", ip],
+                cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=2,
+                timeout=3,
             )
             return r.returncode == 0
         except Exception:

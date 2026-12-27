@@ -17,6 +17,7 @@ from variables.ether.ports      import ports, common_ports
 from variables.ether.mac        import gateway_mac
 from variables.nodeinfo.hostname import get_hostname
 from variables.nodeinfo.os      import os_detect
+from variables.utils.dataset    import JsonlWriter
 
 console  = Console()
 BASE_DIR = Path(__file__).resolve().parent
@@ -49,6 +50,7 @@ class IntrusionDetectionSystem:
         self.current_devices:  dict = {}
         self.alerts:           list = []
         self.offline_this_run: list = []
+        self.writer                 = JsonlWriter("ids")
 
 
     # ── Helpers ───────────────────────────────────────────────────────────────
@@ -167,6 +169,20 @@ class IntrusionDetectionSystem:
         self.offline_detection(base_devices, now_iso)
         self.update_baselines(baseline, gw_ip, gw_mac, hosts, now_iso)
 
+        for mac, info in self.current_devices.items():
+            self.writer.write({
+                "kind":       "device",
+                "cycle":      now_iso,
+                "mac":        mac,
+                "ip":         ", ".join(info.get("IP", [])),
+                "hostname":   info.get("Hostname"),
+                "open_ports": info.get("Open Ports", []),
+                "os":         info.get("Possible OS"),
+                "last_seen":  info.get("Last Seen"),
+            })
+        for alert in self.alerts:
+            self.writer.write({"kind": "alert", "cycle": now_iso, "text": alert})
+
         # Write devices.csv
         try:
             with open(devices_csv, "a", newline="", encoding="utf-8") as f:
@@ -225,6 +241,7 @@ class IntrusionDetectionSystem:
         self.scanning      = True
         self.scan_complete = False
         interval           = every_hours * 3600.0
+        self.writer.start_run("run")
 
         try:
             while True:

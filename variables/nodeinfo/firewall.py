@@ -11,6 +11,9 @@ from datetime import datetime
 from collections import deque
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from variables.utils.dataset import JsonlWriter
+
 
 class IPIntelligence:
     """IP geolocation and threat intelligence with TTL-based caching."""
@@ -92,6 +95,7 @@ class FirewallLogParser:
         self.enable_logging = enable_logging
         self.log_dir        = Path("logs")
         self.csv_lock       = threading.Lock()
+        self.writer         = JsonlWriter("firewall")
 
         if self.enable_logging:
             self._setup_logging()
@@ -141,6 +145,20 @@ class FirewallLogParser:
                         getattr(conn, 'attack_type', 'PROBE'),
                         getattr(conn, 'action',      'DROP'),
                     ])
+
+            self.writer.write({
+                "src_ip":      getattr(conn, 'ip',          'Unknown'),
+                "dst_ip":      getattr(conn, 'dst_ip',      'Unknown'),
+                "port":        getattr(conn, 'port',        'Unknown'),
+                "protocol":    getattr(conn, 'protocol',    'Unknown'),
+                "service":     getattr(conn, 'service',     'Unknown'),
+                "country":     getattr(conn, 'country',     '??'),
+                "city":        getattr(conn, 'city',        'Unknown'),
+                "isp":         getattr(conn, 'isp',         'Unknown'),
+                "threat":      getattr(conn, 'threat',      'UNKNOWN'),
+                "attack_type": getattr(conn, 'attack_type', 'PROBE'),
+                "action":      getattr(conn, 'action',      'DROP'),
+            })
         except Exception:
             pass
 
@@ -237,7 +255,7 @@ class FirewallLogParser:
 
     # ── Entry processing ──────────────────────────────────────────────────────
 
-    def add_entry(self, entry):
+    def add_entry(self, entry, log=True):
         if not entry or entry.get('action') != 'DROP':
             return
 
@@ -275,7 +293,8 @@ class FirewallLogParser:
         conn.threat       = geo.get('threat',      'UNKNOWN')
 
         self.connections.append(conn)
-        self._log_attack(conn)
+        if log:
+            self._log_attack(conn)
 
 
     # ── Log tailing ───────────────────────────────────────────────────────────
@@ -289,12 +308,26 @@ class FirewallLogParser:
             if not os.path.exists(self.log_path):
                 return
 
+            parse = (self.parse_windows_log_line if self.platform == 'win32'
+                     else self.parse_linux_log_line)
+
             with open(self.log_path, 'r', encoding='utf-8', errors='ignore') as f:
+                recent = []
+                try:
+                    for line in f.readlines()[-400:]:
+                        e = parse(line)
+                        if e and e.get('action') == 'DROP':
+                            recent.append(e)
+                except Exception:
+                    recent = []
+                for e in recent[-20:]:
+                    self.add_entry(e, log=False)
+
                 f.seek(0, 2)
                 while self.running:
                     line = f.readline()
                     if line:
-                        entry = self.parse_linux_log_line(line)
+                        entry = parse(line)
                         if entry:
                             self.add_entry(entry)
                     else:
@@ -332,6 +365,8 @@ class FirewallLogParser:
 
     def start(self):
         self.running = True
+        if self.enable_logging:
+            self.writer.start_run("attacks")
         if self.demo_mode:
             target = (self.generate_screenshot_demo_traffic
                       if '--demo-screenshot' in sys.argv

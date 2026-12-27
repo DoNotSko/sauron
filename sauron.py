@@ -105,6 +105,64 @@ def main():
         print("\033[?25h", end="", flush=True)
 
 
+def _win_fix_script(user):
+    return (
+        "netsh advfirewall set allprofiles logging droppedconnections enable | Out-Null; "
+        "$dir = Join-Path $env:SystemRoot 'System32\\LogFiles\\Firewall'; "
+        "if (!(Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }; "
+        f"icacls $dir /grant '{user}:(OI)(CI)R' | Out-Null; "
+        "$log = Join-Path $dir 'pfirewall.log'; "
+        f"if (Test-Path $log) {{ icacls $log /grant '{user}:(R)' | Out-Null }}"
+    )
+
+
+def _run_elevated_windows(script):
+    import base64
+    enc   = base64.b64encode(script.encode("utf-16-le")).decode()
+    outer = ("$p = Start-Process powershell -Verb RunAs -Wait -PassThru "
+             f"-ArgumentList '-NoProfile','-EncodedCommand','{enc}'; exit $p.ExitCode")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", outer], timeout=180)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _linux_fix_cmds(logpath, user):
+    import shlex
+    cmds = ["ufw logging on"]
+    if logpath == "journalctl":
+        if user:
+            cmds.append(f"usermod -aG systemd-journal {shlex.quote(user)}")
+    elif logpath:
+        cmds.append(f"chmod o+r {shlex.quote(logpath)}")
+    return " && ".join(cmds)
+
+
+def _run_elevated_unix(cmd):
+    import shutil
+    if os.environ.get("DISPLAY") and shutil.which("pkexec"):
+        launcher = ["pkexec", "sh", "-c", cmd]
+    elif shutil.which("sudo"):
+        launcher = ["sudo", "sh", "-c", cmd]
+    else:
+        return False
+    try:
+        return subprocess.run(launcher, timeout=180).returncode == 0
+    except Exception:
+        return False
+
+
+def _apply_fix(dashboard):
+    user    = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    logpath = str(dashboard.log_parser.log_path)
+    if sys.platform == "win32":
+        return _run_elevated_windows(_win_fix_script(user))
+    if sys.platform.startswith("linux"):
+        return _run_elevated_unix(_linux_fix_cmds(logpath, user))
+    return False
+
+
 def _warn_no_logs(dashboard: Dashboard):
     """Diagnostic output when no active firewall log source is found."""
     import time
@@ -116,6 +174,8 @@ def _warn_no_logs(dashboard: Dashboard):
 
     if lp == "journalctl":
         print("✗ journalctl is unavailable or returned no kernel messages.")
+    elif dashboard.log_error == "permission":
+        print(f"✗ Firewall log not readable (permission denied): {lp}")
     elif lp_path.exists():
         import time as _t
         st  = lp_path.stat()
@@ -127,17 +187,47 @@ def _warn_no_logs(dashboard: Dashboard):
 
     print("\033[33m")
     if sys.platform == "win32":
-        print("  Enable via: Win+R → wf.msc → Properties → Logging → Log dropped packets = YES")
+        if dashboard.log_error == "permission":
+            print("  pfirewall.log exists but your user cannot read it.")
+            print("  Fix in an elevated (Administrator) PowerShell, then relaunch:")
+            print(r'    $log = "$env:SystemRoot\System32\LogFiles\Firewall\pfirewall.log"')
+            print(r'    icacls $log /grant "$($env:USERNAME):(R)"')
+            print("  Or launch Sauron from an Administrator terminal.")
+        else:
+            print("  Enable logging in an elevated (Administrator) PowerShell, then relaunch:")
+            print("    netsh advfirewall set allprofiles logging droppedconnections enable")
+            print("  Or: Win+R → wf.msc → Properties → Logging → Log dropped packets = YES")
     else:
         print("  Enable UFW logging: sudo ufw logging on")
     print("\n\033[36m  Dashboard will run with no live data until logging is enabled.\033[0m\n")
 
+    can_fix = sys.platform == "win32" or sys.platform.startswith("linux")
+    prompt  = "\033[33m[1] Continue anyway  [2] Exit"
+    if can_fix:
+        prompt += "  [3] Fix it for me (asks for admin)"
+    prompt += ": \033[0m"
+
     try:
-        choice = input("\033[33m[1] Continue anyway  [2] Exit: \033[0m").strip()
-        if choice == "2":
-            sys.exit(0)
+        choice = input(prompt).strip()
     except (KeyboardInterrupt, EOFError):
         sys.exit(0)
+
+    if choice == "2":
+        sys.exit(0)
+
+    if choice == "3" and can_fix:
+        print("\033[36m  Requesting elevated access...\033[0m")
+        if _apply_fix(dashboard):
+            dashboard.log_error     = None
+            dashboard.use_real_logs = dashboard._verify_firewall_logging_active()
+            if dashboard.use_real_logs:
+                print("\033[32m  ✓ Fixed — live firewall feed enabled.\033[0m")
+            else:
+                print("\033[32m  ✓ Logging enabled and read access granted.\033[0m")
+                print("\033[36m  Relaunch Sauron for live data once packets are dropped.\033[0m")
+        else:
+            print("\033[31m  ✗ Fix not applied (cancelled or unavailable). Use the manual steps above.\033[0m")
+        time.sleep(2.0)
 
 
 # good luck ;)

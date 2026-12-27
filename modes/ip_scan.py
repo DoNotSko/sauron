@@ -1,31 +1,25 @@
+import sys
 import socket, random, ipaddress
 
 from threading              import Thread, Lock
 from concurrent.futures     import ThreadPoolExecutor
-from datetime               import datetime
 from pathlib                import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from variables.utils.dataset import JsonlWriter
 
 base_dir = Path(__file__).resolve().parent
-class SaveIps:
 
-    def __init__(self):
-        self.time_stamp = datetime.now().strftime("%Y_%B_%d_%H_%M%p")
-        self.log_path   = base_dir / "IP Scans" / f"{self.time_stamp}.json"
-
-
-    def save(self, found: list):
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-
-            data = [{"ip": ip, "port": port} for ip, port in found]
-
-            self.log_path.write_text(json.dumps(data, indent=4))
-
-            print(f"[+] Saved {len(data)} results → {self.log_path}")
-
-        except Exception as e:
-            print(f"[!] Save error: {e}")
+_PORT_SERVICE = {
+    20: "FTP-DATA", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS",
+    67: "DHCP", 68: "DHCP", 69: "TFTP", 80: "HTTP", 110: "POP3", 119: "NNTP",
+    123: "NTP", 135: "MSRPC", 137: "NetBIOS", 138: "NetBIOS", 139: "NetBIOS",
+    143: "IMAP", 161: "SNMP", 179: "BGP", 389: "LDAP", 443: "HTTPS", 445: "SMB",
+    465: "SMTPS", 500: "IKE", 514: "Syslog", 515: "LPD", 548: "AFP", 554: "RTSP",
+    587: "SMTP-SUB", 631: "IPP", 636: "LDAPS", 873: "rsync", 902: "VMware",
+    989: "FTPS-DATA", 990: "FTPS", 993: "IMAPS", 995: "POP3S", 1433: "MSSQL",
+    3306: "MySQL", 3389: "RDP", 5900: "VNC", 8080: "HTTP-ALT",
+}
 
 
 class MassIPScanner:
@@ -50,44 +44,43 @@ class MassIPScanner:
         self.threads        = 250
         self.timeout        = 1
         self.save           = False
-        self.save_results   = SaveIps()
+        self.save_results   = JsonlWriter("ip_scan")
 
         self.blocks         = []
-        self.ip_pool        = []
+        self._pool_iter     = None
         self.lock           = Lock()
 
 
     def _track_ip_blocks(self):
 
-        with self.lock: 
-            while self.blocks or self.ip_pool:
+        with self.lock:
+            while True:
+                if self._pool_iter is not None:
+                    nxt = next(self._pool_iter, None)
+                    if nxt is not None:
+                        self.scanned_ips += 1
+                        return str(nxt)
+                    self._pool_iter = None
 
-                if not self.ip_pool:
-                    block           = self.blocks.pop(0)
-                    network         = ipaddress.IPv4Network(block)
-                    self.ip_pool    = [str(ip) for ip in network]
-                
-                if self.ip_pool:
- 
-                    self.scanned_ips = self.scanned_ips + 1
-                    return self.ip_pool.pop(0)
-            return None                   
+                if not self.blocks:
+                    return None
+
+                block = self.blocks.pop(0)
+                try:
+                    self._pool_iter = ipaddress.ip_network(block, strict=False).hosts()
+                except ValueError:
+                    self._pool_iter = None
 
     
     def _make_random_ip(self):
 
-        try:
+        ip = (f'{random.randint(1, 254)}.{random.randint(0, 255)}.'
+              f'{random.randint(0, 255)}.{random.randint(1, 254)}')
 
-            ip = f'{random.randint(1,254)}.{random.randint(0,255)}.{random.randint(0,255)}.{random.randint(0,254)}'
+        with self.lock:
+            self.scanned_ips += 1
 
-            with self.lock:
-                self.scanned_ips = self.scanned_ips + 1
-            
-            return ip
-
-        except Exception as e:
-
-            return f"Exception Error: {e}"
+        return ip
     
             
     def _get_ip(self):
@@ -106,17 +99,25 @@ class MassIPScanner:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     s.settimeout(self.timeout)
                     result = s.connect_ex((ip, int(port)))
-                
-                    if result == 0:
-                        with self.lock:
-                            self.online_ips = self.online_ips + 1
-                            self.found.append((ip, port))
 
-                            return f"[+] {ip} --> {port}"
-                        
+                if result == 0:
+                    with self.lock:
+                        self.online_ips += 1
+                        self.found.append((ip, port))
+
+                    if self.save:
+                        self.save_results.write({
+                            "ip":      ip,
+                            "port":    int(port),
+                            "service": _PORT_SERVICE.get(int(port)),
+                            "proto":   "tcp",
+                        })
+
+                    return f"[+] {ip} --> {port}"
+
             except OSError:
                 with self.lock:
-                    self.errors = self.errors + 1
+                    self.errors += 1
 
 
     def _ip_threadder(self):
@@ -139,7 +140,7 @@ class MassIPScanner:
         self.found          = []
         self.errors         = 0
 
-        self.ip_pool        = []
+        self._pool_iter     = None
 
         if ports:
             self.ports      = ports
@@ -149,7 +150,9 @@ class MassIPScanner:
         
         if blocks:
             self.blocks     = list(blocks)
-        
+
+        if self.save:
+            self.save_results.start_run("scan")
 
         try:
             with ThreadPoolExecutor(max_workers=self.threads) as executor:
@@ -169,7 +172,7 @@ class MassIPScanner:
             self.scan_done  = True
 
             if self.save and self.found:
-                self.save_results.save(self.found)
+                print(f"[+] Saved {len(self.found)} results → {self.save_results.path}")
     
     def start(self, ports=None, threads=None, blocks=None):
         Thread(target=self.run, kwargs={"ports": ports, "threads": threads, "blocks": blocks}, daemon=True).start()
