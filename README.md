@@ -44,7 +44,7 @@ full-screen TUI.
 - **IDS Mode** — ARP-based intrusion detection, baseline comparison, and alert logging
 - **Net Scan Panel** — subnet scanner with interface selection (pick the NIC to scan), hostname, port, and OS detection
 - **ARP Cache Poison** — interface-select ARP / VLAN double-tag MITM panel with armed / disengaged states
-- **Mass IP Scanner** *(module)* — multithreaded random / country-block internet port sweep (`modes/ip_scan.py`)
+- **Mass IP Scanner** — multithreaded internet port sweep with on-panel **country selection** (enter an ISO code like `US` / `RU` → scans that country's CIDR blocks from the bundled GeoIP dataset), raw CIDR blocks, or random public IPv4 (`M` key)
 - **Operator Mode** — detailed stats: top IPs, top ports, protocol breakdown, scan attempts
 - **Attack Detail Overlay** — deep-dive on the latest blocked connection
 - **7 Themes** — Matrix, Amber, Nord, Dracula, Mono, Rainbow, Skittles
@@ -123,6 +123,7 @@ python3 sauron.py --log-path /var/log/ufw.log  # Custom firewall log path
 | `S` | Net scan: open panel → pick interface → scan (type a number, or a subnet base, then `Enter`) |
 | `I` | IDS: Open → Start → Stop → Close (4-press cycle) |
 | `X` | ARP poison: Open → Arm → Stop → Close (4-press cycle) |
+| `M` | Mass IP scan: open → enter a country code (`US` / `RU` / …) or CIDR block(s), or blank for random → scan; `M` to stop, again to close |
 | `Q` / `Esc` | Quit |
 
 ---
@@ -154,6 +155,30 @@ Press 2 → Arm + pick iface  (type the interface number, poison thread starts)
 Press 3 → Disengage         (stops poisoning, panel stays open)
 Press 4 → Panel closes      (returns to globe view)
 ```
+
+---
+
+## Mass IP Scanner
+
+> ⚠️ Sweeps **random public IPv4** or whole **country IP ranges** across the
+> internet. Use only on infrastructure you own or are authorized to test.
+
+Press `M` to open the panel, then enter a target and press `Enter`:
+
+| Input | Scans |
+|-------|-------|
+| ISO country code — `US`, `RU`, `CN`, `GB`, `DE`, … | that country's CIDR blocks (bundled GeoIP dataset in `variables/utils/country/`) |
+| CIDR block(s) — `10.0.0.0/8` or `192.0.2.0/24,198.51.100.0/24` | the given ranges |
+| *(blank)* | random public IPv4 |
+
+```
+Press M → open panel + target prompt
+Enter  → scan starts   (hits stream to database/ip_scan/*.jsonl)
+Press M → stop
+Press M → close panel
+```
+
+The country → CIDR dataset loads lazily on the first country scan, then caches.
 
 ---
 
@@ -243,7 +268,8 @@ sauron/
 ├── README.md
 ├── .gitignore
 ├── docs/
-│   └── demo.gif                 # README live demo
+│   ├── intro.gif                # Boot-eye animation
+│   └── demo.gif                 # Dashboard demo
 ├── frontend/
 │   ├── dashboard.py             # Full-screen TUI renderer + input loop
 │   ├── globe.py                 # 3D ASCII globe renderer
@@ -253,7 +279,7 @@ sauron/
 ├── modes/
 │   ├── IDS.py                   # Intrusion detection module
 │   ├── netscan.py               # Local subnet scanner
-│   └── ip_scan.py               # Mass IP / port sweep (standalone module)
+│   └── ip_scan.py               # Mass IP sweep + country selection (wired to [M])
 ├── variables/
 │   ├── ether/
 │   │   ├── gateway.py           # Gateway / subnet detection
@@ -273,6 +299,7 @@ sauron/
 │   │   ├── IP.py                # IP spoof module
 │   │   └── URL.py               # URL module
 │   └── utils/
+│       ├── country/             # Bundled GeoIP: country → CIDR blocks (238 countries)
 │       ├── dataset.py           # Shared JSONL dataset writer (database/)
 │       ├── alerts.py            # Alert helpers
 │       ├── baseline.py          # Baseline read/write
@@ -289,18 +316,27 @@ sauron/
                 └── report.md
 ```
 
----
 
 ## Threat Classification
 
-| Level | Meaning |
-|-------|---------|
-| `CLOUD` | AWS, GCP, Azure, DigitalOcean, Cloudflare, etc. |
-| `HOSTING` | VPS, dedicated servers, datacenters |
-| `ISP` | Residential / commercial ISP addresses |
-| `SAFE` | Known clean residential traffic |
-| `LOCAL` | Private network address |
-| `UNKNOWN` | Could not classify |
+|-----------------------------------------------------------|
+| Level     | Definition                                    |
+|-----------|-----------------------------------------------|
+| `CLOUD`   | AWS, GCP, Azure, DigitalOcean, Cloudflare, etc|
+|-----------------------------------------------------------|
+| `HOSTING` | VPS, dedicated servers, datacenters           |
+|-----------------------------------------------------------|
+| `ISP`     | Residential / commercial ISP addresses        |
+|-----------------------------------------------------------|
+| `SAFE`    | Known clean residential traffic               |
+|-----------------------------------------------------------|
+| `LOCAL`   | Private network address                       |
+|-----------------------------------------------------------|
+| `UNKNOWN` | Could not classify                            |
+|-----------------------------------------------------------|
+
+
+
 
 ---
 
@@ -445,4 +481,4 @@ MIT: do whatever you want, just don't use it for evil doe.
 ---
 
 *"I see you. -Sauron"*
-# sauron
+# Educational/Research Purposes Only

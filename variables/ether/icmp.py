@@ -5,6 +5,7 @@ import subprocess
 class ICMP:
 
     def ping(self, ip: str) -> bool:
+
         try:
             if sys.platform == "win32":
                 cmd = ["ping", "-n", "1", "-w", "1000", ip]
