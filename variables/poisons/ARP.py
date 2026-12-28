@@ -11,6 +11,7 @@ from variables.ether.gateway  import NetInfo
 from variables.ether.mac      import my_mac, gateway_mac, target_mac as get_mac
 from variables.utils.signals  import install_sigint_handler
 from variables.utils.dataset  import JsonlWriter
+from variables.utils.interfaces import list_ifaces
 
 from rich.console import Console
 
@@ -23,7 +24,8 @@ class ARPPoison:
                  target_ip=None, target_mac=None, source_mac=None):
         self.router_ip      = router_ip  or NetInfo.get("gateway")
         self.router_mac     = router_mac or gateway_mac
-        self.ifaces         = ifaces     or n.interfaces()
+        self.iface_infos    = list_ifaces()
+        self.ifaces         = ifaces or [d["name"] for d in self.iface_infos] or n.interfaces()
         self.target_ip      = target_ip
         self.target_mac     = target_mac or (get_mac(target_ip) if target_ip else None)
         self.source_mac     = source_mac or my_mac
@@ -33,6 +35,12 @@ class ARPPoison:
         self.stop           = install_sigint_handler(console)
         self.stop_requested = False
         self.writer         = JsonlWriter("arp")
+
+
+    def refresh_interfaces(self):
+        self.iface_infos = list_ifaces()
+        self.ifaces      = [d["name"] for d in self.iface_infos] or n.interfaces()
+        return self.ifaces
 
 
     # ── ARP cache poison ──────────────────────────────────────────────────────

@@ -12,15 +12,18 @@ from blessed import Terminal
 
 from frontend.globe                 import Globe
 from frontend.icons                 import DEATH_STAR_STATIC
+from frontend.canvas                import Canvas, Menu, Pane, fit, pad, has_truecolor
 from variables.nodeinfo.firewall    import FirewallLogParser
 from variables.nodeinfo.system_info import get_system_info
 from modes.netscan                  import net_scan_panel
 from modes.IDS                      import ids_panel
 from modes.ip_scan                  import mass_ip_scanner
+from modes.probe                    import prober
 from variables.poisons.ARP          import arp_p, arp_poison
-from frontend.constants             import VERSION, RESET, rgb, rgb_bg
+from variables.utils.countries      import list_countries
+from frontend.constants             import VERSION, CREDIT, RESET, WHITE, lerp, build_palette
 
-ACCENT, PAPER, DIM, FAINT, OK, WARN, BAD = 0, 1, 2, 3, 4, 5, 6
+FPS = 24
 
 
 class Dashboard:
@@ -41,11 +44,8 @@ class Dashboard:
         "bright_magenta": (255, 0,   255), "magenta":        (255, 0,   255),
         "bright_blue":    (100, 149, 237), "blue":           (0,   0,   255),
         "bright_white":   (255, 255, 255), "white":          (200, 200, 200),
-        "bright_red":     (255, 0,   0),   "red":            (255, 0,   0),
+        "bright_red":     (255, 60,  52),  "red":            (255, 0,   0),
         "orange":         (255, 165, 0),   "purple":         (138, 43,  226),
-        "paper":          (236, 238, 239), "dim":            (143, 148, 152),
-        "faint":          (68,  72,  75),  "ok":             (80,  200, 120),
-        "warn":           (230, 200, 80),  "bad":            (235, 90,  90),
     }
 
     _RAINBOW  = [(255,0,0), (255,127,0), (255,255,0), (0,255,0), (0,191,255), (138,43,226), (255,0,255)]
@@ -65,6 +65,8 @@ class Dashboard:
         tidx                     = self.theme_names.index(theme) if theme in self.THEMES else 0
         self.current_theme_index = tidx
         self.theme               = self.THEMES[self.theme_names[tidx]]
+        self._accent             = self._RGB.get(self.theme["globe"], (0, 255, 65))
+        self.pal                 = build_palette(self._accent)
 
         # UI state
         self.paused                 = False
@@ -82,29 +84,51 @@ class Dashboard:
         self.arp_posion_mode        = False
         self.mass_mode              = False
         self.ids_panel_open         = False
-        self.ip_scan_mode           = False
-        self.ip_scan_panel_open     = False
 
         self.running                = True
         self.globe                  = None
 
         self.ids_panel_state        = 0
         self.arp_poison_panel_state = 0
-        self.ip_scan_state          = 0
 
         # ARP input state
         self.arp_input_mode         = False
         self.arp_input_buffer       = ""
-
-        # IP Scan input state
-        self.ip_input_mode          = False
-        self.ip_input_buffer        = ""
 
         self.netscan_input_mode   = False
         self.netscan_input_buffer = ""
 
         self.mass_input_mode      = False
         self.mass_input_buffer    = ""
+        self.mass_pick_index      = 0
+        self._mass_opts_cache     = None
+
+        self.probe_mode           = False
+        self.probe_input_mode     = False
+        self.probe_input_buffer   = ""
+
+        self.menu_mode            = False
+        self.menu_index           = 0
+        self.menu_items           = [
+            ("Attack Globe", "Live 3D attack map",          None),
+            ("Net Scan",     "Scan the local subnet",       "S"),
+            ("IDS",          "Intrusion detection",         "I"),
+            ("ARP Poison",   "ARP / VLAN MITM",             "X"),
+            ("Mass IP Scan", "Internet-wide port sweep",    "M"),
+            ("Probe",        "Port-probe an IP / host / file", "R"),
+            ("Operator",     "Detailed attack stats",       "O"),
+        ]
+        self.modules_menu = Menu([(l, b, (h or ""), None) for l, b, h in self.menu_items])
+
+        # Header tab bar (animated sliding bracket)
+        self.tab_defs = [("Globe", 0), ("Net", 1), ("IDS", 2), ("ARP", 3),
+                         ("Mass", 4), ("Probe", 5), ("Ops", 6), ("Menu", 7)]
+        self.tabs     = Menu([(lbl, "", "", idx) for lbl, idx in self.tab_defs])
+        self.mark     = None
+
+        # Render state
+        self.truecolor = True
+        self._prev     = None
 
         # System info cache
         self.sys_info_cache         = None
@@ -129,6 +153,7 @@ class Dashboard:
         self.netscan                          = net_scan_panel
         self.ids_panel                        = ids_panel
         self.mass_scanner                     = mass_ip_scanner
+        self.prober                           = prober
         self.arp_poison_panel                 = arp_p
         self.arp_poison_mode                  = arp_poison
 
@@ -206,25 +231,37 @@ class Dashboard:
 
     def cycle_theme(self):
         self.current_theme_index = (self.current_theme_index + 1) % len(self.theme_names)
-        self.theme = self.THEMES[self.theme_names[self.current_theme_index]]
+        self.theme   = self.THEMES[self.theme_names[self.current_theme_index]]
+        self._accent = self._RGB.get(self.theme["globe"], (0, 255, 65))
+        self.pal     = build_palette(self._accent)
 
     def get_rotation(self):
         if self.paused:
             return self.pause_rotation
         return -(time.time() - self.start_time) / self.rotation_period * 2 * math.pi
 
-    def get_color(self, color_name, color_idx=0, dim=False):
-        if color_idx > 0:
+    # Ripple cadence (seconds): first wave, then one every PERIOD, each lasting RISE.
+    _PULSE_FIRST, _PULSE_PERIOD, _PULSE_RISE = 1.2, 5.0, 1.25
+
+    def _globe_pulse(self, rotation):
+        # Seconds since start, recovered from the rotation clock so it freezes on pause.
+        if self.rotation_period <= 0:
+            return None
+        elapsed = -rotation * self.rotation_period / (2 * math.pi)
+        w = ((elapsed - self._PULSE_FIRST) % self._PULSE_PERIOD) / self._PULSE_RISE
+        return w if 0.0 <= w < 1.0 else None
+
+    def _globe_rgb(self, ch, cidx, shaded):
+        if ch == "*":
+            return lerp(self._accent, WHITE, .55)
+        if cidx > 0:
             palette = self._SKITTLES if self.theme.get("skittles") else self._RAINBOW
-            r, g, b = palette[(color_idx - 1) % len(palette)]
+            r, g, b = palette[(cidx - 1) % len(palette)]
         else:
-            r, g, b = self._RGB.get(color_name, (255, 255, 255))
-
-        if dim:
+            r, g, b = self._accent
+        if shaded:
             r, g, b = int(r * .6), int(g * .6), int(b * .6)
-
-        code = rgb(r, g, b)
-        return lambda text: code + str(text) + RESET
+        return (r, g, b)
 
 
     # ── Death Star renderer ───────────────────────────────────────────────────
@@ -272,122 +309,7 @@ class Dashboard:
         return screen
 
 
-    # ── Panel row renderer ────────────────────────────────────────────────────
-
-    def _render_rows(self, width, height, rows):
-        screen  = [[(" ", ACCENT, False)] * width for _ in range(height)]
-        start_y = max(1, (height - len(rows)) // 2)
-        for i, segs in enumerate(rows):
-            y = start_y + i
-            if y >= height - 1:
-                break
-            x = 3
-            for text, role in segs:
-                for ch in str(text):
-                    if 2 <= x < width - 2:
-                        screen[y][x] = (ch, role, False)
-                    x += 1
-        return screen
-
-    def _rule(self, width):
-        return [("─" * (width - 6), FAINT)]
-
-
-    # ── Operator panel ────────────────────────────────────────────────────────
-
-    def render_operator_panel(self, width, height):
-        conns = self.log_parser.get_connections()
-        tcp   = sum(1 for c in conns if getattr(c, "protocol", "") == "TCP")
-        udp   = sum(1 for c in conns if getattr(c, "protocol", "") == "UDP")
-
-        threat_map = {"SAFE": 0, "ISP": 0, "CLOUD": 0, "HOSTING": 0, "LOCAL": 0, "UNKNOWN": 0}
-        for c in conns:
-            t = getattr(c, "threat", "UNKNOWN")
-            threat_map[t] = threat_map.get(t, 0) + 1
-
-        ip_cnt, port_cnt = {}, {}
-        for c in conns:
-            ip   = getattr(c, "ip",   "?")
-            port = getattr(c, "port", "?")
-            ip_cnt[ip]     = ip_cnt.get(ip,     0) + 1
-            port_cnt[port] = port_cnt.get(port, 0) + 1
-
-        top_ips   = sorted(ip_cnt.items(),   key=lambda x: -x[1])[:5]
-        top_ports = sorted(port_cnt.items(), key=lambda x: -x[1])[:5]
-        scan_cnt  = sum(1 for c in conns if "SCAN" in getattr(c, "attack_type", ""))
-
-        trole = {"SAFE": OK, "ISP": OK, "CLOUD": WARN, "HOSTING": BAD, "UNKNOWN": BAD, "LOCAL": DIM}
-
-        rows = [
-            [("Connections", DIM)],
-            [("  Total ", DIM), (len(conns), PAPER), ("   TCP ", DIM), (tcp, PAPER), ("   UDP ", DIM), (udp, PAPER)],
-            [("  Scans ", DIM), (scan_cnt, WARN if scan_cnt else PAPER)],
-            [],
-            [("Threat breakdown", DIM)],
-            *[[(f"  {k:<9}", DIM), (v, trole.get(k, PAPER))] for k, v in threat_map.items()],
-            [],
-            [("Top sources", DIM)],
-        ]
-        rows += ([[(f"  {ip:<18}", PAPER), (cnt, DIM)] for ip, cnt in top_ips] or [[("  None", FAINT)]])
-        rows += [[], [("Top ports", DIM)]]
-        for port, cnt in top_ports:
-            svc = next((getattr(c, "service", "?") for c in conns if getattr(c, "port", "") == port), "?")
-            rows.append([(f"  :{port:<6}", PAPER), (f"{svc:<11}", DIM), (cnt, PAPER)])
-        if not top_ports:
-            rows.append([("  None", FAINT)])
-        rows += [[], [("[O] Back to Globe", FAINT)]]
-
-        return self._render_rows(width, height, rows)
-
-
-    # ── Net-scan panel ────────────────────────────────────────────────────────
-
-    def render_netscan_panel(self, width, height):
-        with self.netscan._lock:
-            results = list(self.netscan.results)
-
-        if self.netscan.scanning:
-            status, srole = "Scanning…", ACCENT
-        elif self.netscan.scan_done:
-            status, srole = f"Done · {len(results)} host(s)", OK
-        else:
-            status, srole = "Ready", DIM
-
-        iface_label = ("Selecting…" if self.netscan_input_mode
-                       else (self.netscan.selected_iface or "Auto"))
-
-        rows = [
-            [("Interface  ", DIM), (iface_label, PAPER)],
-            [("Range      ", DIM), (self.netscan.scan_range or "—", PAPER)],
-            [("Status     ", DIM), (status, srole)],
-            self._rule(width),
-        ]
-
-        if self.netscan_input_mode:
-            rows.append([("Select interface to scan", DIM)])
-            ifaces = list(self.netscan.ifaces)
-            if ifaces:
-                for i, iface in enumerate(ifaces, 1):
-                    rows.append([(f"  {i}  ", ACCENT), (iface, PAPER)])
-            else:
-                rows.append([("  No IPv4 interface — type a subnet base", FAINT)])
-            rows.append([("  › ", DIM), (self.netscan_input_buffer + "█", PAPER)])
-            rows.append([("[Enter] Scan    [Esc] Cancel", FAINT)])
-        else:
-            rows.append([(f"{'IP':<16}{'Hostname':<20}{'Ports'}", DIM)])
-            max_rows = height - len(rows) - 6
-            if not results:
-                rows.append([("Scanning…" if self.netscan.scanning else "No results — press S to pick an interface", FAINT)])
-            else:
-                for r in results[-max(1, max_rows):]:
-                    ports_str = ",".join(str(p) for p in r["ports"]) if r["ports"] else "none"
-                    host      = (r["hostname"][:18] if r["hostname"] else "—")
-                    rows.append([(f"{r['ip']:<16}", PAPER), (f"{host:<20}", DIM),
-                                 (ports_str, OK if r["ports"] else FAINT)])
-
-        rows += [[], [("[S] Rescan   [O] Operator   [Q] Quit", FAINT)]]
-        return self._render_rows(width, height, rows)
-
+    # ── Navigation / mode helpers ─────────────────────────────────────────────
 
     def _open_netscan_picker(self):
         self.netscan.refresh_interfaces()
@@ -398,124 +320,125 @@ class Dashboard:
         self.mass_input_mode   = True
         self.mass_input_buffer = ""
 
+    def _back_to_globe(self):
+        if self.ids_panel_state:
+            self.ids_panel.stop_requested = True
+            self.ids_panel.scanning       = False
+            self.ids_panel_state          = 0
+        if self.arp_poison_panel_state:
+            self.arp_poison_panel.stop_requested = True
+            self.arp_poison_panel.active         = False
+            self.arp_poison_panel_state          = 0
+        if self.mass_scanner.scanning:
+            self.mass_scanner.scanning = False
+        self.prober.stop()
+        self.menu_mode          = False
+        self.netscan_mode       = False
+        self.netscan_input_mode = False
+        self.operator_mode      = False
+        self.death_star_mode    = False
+        self.mass_mode          = False
+        self.mass_input_mode    = False
+        self.probe_mode         = False
+        self.probe_input_mode   = False
+        self.ids_mode           = False
+        self.arp_posion_mode    = False
+        self.arp_input_mode     = False
 
-    # ── IDS panel ─────────────────────────────────────────────────────────────
+    def _menu_activate(self):
+        label = self.menu_items[self.menu_index][0]
+        if label == "Attack Globe":
+            self._back_to_globe()
+            return
+        self.menu_mode       = False
+        self.netscan_mode    = False
+        self.operator_mode   = False
+        self.ids_mode        = False
+        self.arp_posion_mode = False
+        self.mass_mode       = False
+        self.probe_mode      = False
 
-    def render_ids_panel(self, width, height):
-        if self.ids_panel.scanning:
-            status, srole = "Monitoring…", ACCENT
-        elif self.ids_panel.scan_complete:
-            status, srole = "Terminated", BAD
-        else:
-            status, srole = "Standby", DIM
+        if label == "Net Scan":
+            self.netscan_mode = True
+            if not self.netscan.scanning:
+                self._open_netscan_picker()
+        elif label == "IDS":
+            self.ids_mode = True
+            if self.ids_panel_state == 0:
+                self.ids_panel_state          = 1
+                self.ids_panel.stop_requested = False
+                self.ids_panel.scanning       = False
+                self.ids_panel.scan_complete  = False
+        elif label == "ARP Poison":
+            self.arp_posion_mode = True
+            if self.arp_poison_panel_state == 0:
+                self.arp_poison_panel_state          = 1
+                self.arp_poison_panel.active         = False
+                self.arp_poison_panel.inactive       = False
+                self.arp_poison_panel.stop_requested = False
+        elif label == "Mass IP Scan":
+            self.mass_mode = True
+            if not self.mass_scanner.scanning:
+                self._open_mass_picker()
+        elif label == "Probe":
+            self.probe_mode = True
+            if not self.prober.scanning:
+                self.probe_input_mode   = True
+                self.probe_input_buffer = ""
+        elif label == "Operator":
+            self.operator_mode = True
 
-        alerts = self.ids_panel.alerts if hasattr(self.ids_panel, "alerts") else []
+    def _active_tab(self):
+        if self.netscan_mode:    return 1
+        if self.ids_mode:        return 2
+        if self.arp_posion_mode: return 3
+        if self.mass_mode:       return 4
+        if self.probe_mode:      return 5
+        if self.operator_mode:   return 6
+        return 0
 
-        rows = [
-            [("Subnet     ", DIM), (self.ids_panel.subnet or "Auto-detect", PAPER)],
-            [("Status     ", DIM), (status, srole)],
-            [("Devices    ", DIM), (len(self.ids_panel.current_devices), PAPER)],
-            [("Alerts     ", DIM), (len(alerts), WARN if alerts else PAPER)],
-            self._rule(width),
-        ]
+    def _switch_tab(self, delta):
+        idx = (self._active_tab() + delta) % len(self.menu_items)
+        self.menu_mode = self.netscan_mode = self.ids_mode = False
+        self.arp_posion_mode = self.mass_mode = self.probe_mode = self.operator_mode = False
+        self.netscan_input_mode = self.mass_input_mode = False
+        self.probe_input_mode = self.arp_input_mode = False
+        if   idx == 1: self.netscan_mode    = True
+        elif idx == 2: self.ids_mode        = True
+        elif idx == 3: self.arp_posion_mode = True
+        elif idx == 4: self.mass_mode       = True
+        elif idx == 5: self.probe_mode      = True
+        elif idx == 6: self.operator_mode   = True
 
-        max_rows = height - len(rows) - 6
-        if alerts:
-            for a in alerts[-max(1, max_rows):]:
-                line  = a.split(chr(10))[0]
-                arole = BAD if "[X]" in line else WARN if "[!]" in line else OK if "[+]" in line else PAPER
-                clean = line.replace("[!]", "").replace("[+]", "").replace("[X]", "").strip()
-                rows.append([("● ", arole), (clean, PAPER)])
-        else:
-            rows.append([("Waiting for results…" if self.ids_panel.scanning else "No alerts yet", FAINT)])
+    def _header_tab_index(self):
+        if self.menu_mode:       return 7
+        if self.netscan_mode:    return 1
+        if self.ids_mode:        return 2
+        if self.arp_posion_mode: return 3
+        if self.mass_mode:       return 4
+        if self.probe_mode:      return 5
+        if self.operator_mode:   return 6
+        return 0
 
-        rows += [[], [("[I] Start/Stop   [O] Operator   [Q] Quit", FAINT)]]
-        return self._render_rows(width, height, rows)
+    @staticmethod
+    def _threat_role(t):
+        return ("ok"   if t in ("SAFE", "ISP")        else
+                "warn" if t == "CLOUD"                 else
+                "bad"  if t in ("HOSTING", "UNKNOWN")  else "paper")
 
-
-    # ── ARP Poison panel ──────────────────────────────────────────────────────
-
-    def render_arp_poison_panel(self, width, height):
-        if self.arp_poison_panel.active:
-            status, srole = "Poisoning ARP cache…", BAD
-        elif self.arp_poison_panel.inactive:
-            status, srole = "Disengaged", DIM
-        else:
-            status, srole = "Payload armed", WARN
-
-        selected = getattr(self.arp_poison_panel, "target_ip", None) or "None selected"
-
-        rows = [
-            [("Router     ", DIM), (self.arp_poison_panel.router_ip or "Auto-detect", PAPER)],
-            [("Status     ", DIM), (status, srole)],
-            [("Target     ", DIM), (selected, PAPER)],
-            self._rule(width),
-        ]
-
-        if self.arp_input_mode:
-            rows.append([("Select network interface", DIM)])
-            for i, iface in enumerate(self.arp_poison_panel.ifaces, 1):
-                rows.append([(f"  {i}  ", ACCENT), (str(iface), PAPER)])
-            rows.append([("  › ", DIM), (self.arp_input_buffer + "█", PAPER)])
-            rows.append([("[Enter] Select    [Esc] Cancel", FAINT)])
-        else:
-            response = getattr(self.arp_poison_panel, "response", [])
-            if isinstance(response, dict):
-                response = list(response.values())
-            max_rows = height - len(rows) - 6
-            if response:
-                for a in response[-max(1, max_rows):]:
-                    rows.append([("● ", OK), (str(a).split(chr(10))[0], PAPER)])
-            else:
-                rows.append([("Deploying payload…" if self.arp_poison_panel.active else "No response yet", FAINT)])
-
-        rows += [[], [("[X] Start/Stop   [O] Operator   [Q] Quit", FAINT)]]
-        return self._render_rows(width, height, rows)
-
-
-    # ── Mass IP panel ─────────────────────────────────────────────────────────
-
-    def render_mass_panel(self, width, height):
-        st = self.mass_scanner.status
-
-        if self.mass_input_mode:
-            status, srole = "Awaiting target blocks", WARN
-        elif self.mass_scanner.scanning:
-            status, srole = "Scanning…", ACCENT
-        elif self.mass_scanner.scan_done:
-            status, srole = f"Done · {len(st['Found'])} hit(s)", OK
-        else:
-            status, srole = "Standby", DIM
-
-        target = self.mass_scanner.country or "Random public IPv4"
-
-        rows = [
-            [("Target     ", DIM), (target, PAPER)],
-            [("Status     ", DIM), (status, srole)],
-            [("Scanned    ", DIM), (st["Scanned"], PAPER), ("   Online ", DIM),
-             (st["Online"], OK), ("   Errors ", DIM), (st["Errors"], DIM)],
-            self._rule(width),
-        ]
-
-        if self.mass_input_mode:
-            rows.append([("Select a country, or enter CIDR block(s)", DIM)])
-            rows.append([("Country:  ", FAINT), ("US RU CN GB DE IR BR NL …", PAPER), ("  (ISO code)", FAINT)])
-            rows.append([("CIDR:     ", FAINT), ("10.0.0.0/8   192.0.2.0/24,198.51.100.0/24", PAPER)])
-            rows.append([("Blank = random public IPv4", FAINT)])
-            rows.append([("  › ", DIM), (self.mass_input_buffer + "█", PAPER)])
-            rows.append([("[Enter] Start    [Esc] Cancel", FAINT)])
-        else:
-            rows.append([(f"{'IP':<18}{'Port'}", DIM)])
-            found    = st["Found"]
-            max_rows = height - len(rows) - 6
-            if found:
-                for ip, port in found[-max(1, max_rows):]:
-                    rows.append([(f"{ip:<18}", PAPER), (f":{port}", ACCENT)])
-            else:
-                rows.append([("Scanning…" if self.mass_scanner.scanning else "No hits yet", FAINT)])
-
-        rows += [[], [("[M] Start/Stop   [O] Operator   [Q] Quit", FAINT)]]
-        return self._render_rows(width, height, rows)
+    @staticmethod
+    def _pct(s):
+        s = str(s)
+        i = s.rfind("%")
+        if i <= 0:
+            return None
+        j = i
+        while j > 0 and s[j - 1].isdigit():
+            j -= 1
+        try:
+            return max(0.0, min(1.0, int(s[j:i]) / 100))
+        except ValueError:
+            return None
 
 
     # ── Analysis helpers ──────────────────────────────────────────────────────
@@ -539,254 +462,409 @@ class Dashboard:
                 "threat": "Depends on activity"}
 
 
-    # ── IP scanner panel ──────────────────────────────────────────────────────
+    # ── Panels (rendered through a Pane) ──────────────────────────────────────
 
-    def render_ip_scan_panel(self, width, height):
-        screen = [[(" ", 0, False)] * width for _ in range(height)]
-        p      = self.ip_scan_panel
-        inner  = width - 4
-        pad_x  = 2
+    def _prompt(self, p, buffer):
+        blink = "█" if time.time() % 1 < .6 else " "
+        p.line(("› ", "accent"), (buffer + blink, "paper"))
 
-        if p and p.scanning:
-            status = "SCANNING..."
-        elif p and p.scan_done:
-            status = "COMPLETE"
+    def _mass_all(self):
+        if self._mass_opts_cache is None:
+            self._mass_opts_cache = [("", "Random public IPv4")] + list_countries()
+        return self._mass_opts_cache
+
+    def _mass_options(self):
+        """All targets, narrowed by whatever is typed (name or code substring)."""
+        q = self.mass_input_buffer.strip().lower()
+        if not q:
+            return self._mass_all()
+        return [o for o in self._mass_all() if q in o[1].lower() or q in o[0].lower()]
+
+    def _draw_scroll_list(self, p, rows, index, empty=""):
+        """Render a scrolling, highlighted list of (left, right) string rows."""
+        vis = max(1, p.left - 1)
+        if not rows:
+            if empty:
+                p.say(empty, "dim", dot="warn")
+            return
+        n   = len(rows)
+        top = 0 if n <= vis else max(0, min(index - vis // 2, n - vis))
+        rw  = 8
+        lw  = max(4, p.w - 3 - rw - 1)
+        for i in range(top, min(n, top + vis)):
+            left, right = rows[i]
+            sel = (i == index)
+            p.line((" › " if sel else "   ", "accent"),
+                   (pad(fit(left, lw), lw), "paper" if sel else "dim"),
+                   (" " + fit(right, rw), "accent" if sel else "faint"))
+
+    def _draw_iface_picker(self, p, infos, buffer):
+        p.line(("Select an interface", "dim"))
+        p.rule()
+        if infos:
+            for i, d in enumerate(infos, 1):
+                dot = "ok" if (d.get("up") and d.get("ip")) else "faint"
+                ipv = (d.get("ip") or "no IPv4", "paper" if d.get("ip") else "faint")
+                p.line((f" {i} ", "accent"), ("● ", dot),
+                       (pad(fit(d.get("name", "?"), 26), 28), "paper"), ipv)
         else:
-            status = "READY"
+            p.say("no interfaces found — type a subnet base, e.g. 192.168.1", "dim", dot="warn")
+        p.gap()
+        self._prompt(p, buffer)
+        p.line(("number or name, then Enter  ·  Esc to cancel", "faint"))
 
-        sep  = "═" * inner
-        dash = "─" * inner
+    def _panel_netscan(self, p):
+        ns = self.netscan
+        with ns._lock:
+            results = list(ns.results)
 
-        lines = [
-            sep,
-            "IP SCANNER".center(inner),
-            sep,
-            f"  Status   : {status}",
-            dash,
-        ]
-        # ── country selection ───────────────────────────────────────────────
-        if self.ip_country_mode:
-            if not self.ip_country_options:
-                lines += [" No countries loaded.", " Press ESC to cancel."]
-            else:
-                country = self.ip_country_options[self.ip_country_index]
-                lines += [
-                    " Select country (Left/Right):",
-                    f" > {country}",
-                    " ENTER to choose | ESC to cancel",
-                ]
-
-        # ── thread count prompt ───────────────────────────────────────────────
-        elif self.ip_input_mode == "ip_threads":
-            lines += [
-                "  Enter thread count (default 250):",
-                f"  > {self.ip_input_buffer}█",
-                "",
-                "  ENTER to start  |  ESC to cancel",
-            ]
-
-        # ── live scan view ────────────────────────────────────────────────────
-        elif p and (p.scanning or p.scan_done):
-            scanned  = getattr(p, "scanned_ips",   0)
-            online   = getattr(p, "online_ips",    0)
-            errors   = getattr(p, "errors",        0)
-            threads  = getattr(p, "threads",       0)
-            hit_rate = f"{(online / scanned * 100):.3f}%" if scanned > 0 else "0.000%"
-            blocks   = getattr(p, "scanned_blocks",0)
-
-            lines += [
-                f"  Scanned  : {scanned:,}",
-                f"  Online   : {online:,}",
-                f"  Hit Rate : {hit_rate}",
-                f"  Offline  : {errors:,}",
-                f"  Threads  : {threads}",
-                f"  Blocks   : {blocks}",
-                dash,
-            ]
-            
-            # live IP feed — fills all remaining rows
-            found       = getattr(p, "found", [])
-            header_rows = len(lines)
-            footer_rows = 3                              # dash + controls + sep
-            feed_rows   = max(1, height - header_rows - footer_rows)
-            visible     = found[-feed_rows:]
-
-            if visible:
-                for ip, port in visible:
-                    lines.append(f"  [+] {ip} ───> {port}"[:inner])
-            else:
-                dots = "." * (int(time.time() * 2) % 4)
-                lines.append(f"  Waiting for hits{dots}")
-
-        # ── idle ──────────────────────────────────────────────────────────────
+        if ns.scanning:
+            st, role = "Scanning", "accent"
+        elif ns.scan_done:
+            st, role = "Complete", "ok"
         else:
-            lines += [
-                "  Press [M] again to start scan" if p
-                else "  IP Scan module not configured correctly"
-            ]
+            st, role = "Ready", "dim"
 
-        lines += [
-            dash,
-            "  [M] New scan   [X] Close   [Q] Quit",
-            sep,
-        ]
+        p.state(st, role, busy=ns.scanning)
+        p.field("Interface", "selecting…" if self.netscan_input_mode else (ns.selected_iface or "auto"))
+        p.field("Range",     ns.scan_range or "—")
+        p.field("Hosts",     (str(len(results)), "ok" if results else "dim"))
+        p.gap()
 
-        start_y = max(0, (height - len(lines)) // 2)
-        for i, line in enumerate(lines):
-            y = start_y + i
-            if y >= height:
-                break
-            self._write_line(screen, y, pad_x, line[:inner], width)
+        if self.netscan_input_mode:
+            self._draw_iface_picker(p, getattr(ns, "iface_infos", []), self.netscan_input_buffer)
+            return
 
-        return screen
+        p.rule()
+        if not results:
+            p.say("scanning…" if ns.scanning else "no results — press S to pick an interface", "dim")
+            return
+        for r in results[-max(1, p.left):]:
+            ports = ",".join(str(x) for x in r["ports"]) if r["ports"] else "none"
+            host  = r["hostname"] or "—"
+            p.line((pad(r["ip"], 16), "paper"), (pad(fit(host, 18), 20), "dim"),
+                   (ports, "ok" if r["ports"] else "faint"))
 
-    def _write_line(self, screen, y, x0, text, width):
-        for j, ch in enumerate(text):
-            if x0 + j < width:
-                screen[y][x0 + j] = (ch, 0, False)
-
-    # ── Main render ───────────────────────────────────────────────────────────
-
-    def render(self):
-        globe_w = int(self.term.width * 0.65)
-        globe_h = self.term.height - 2
-
-        if self.globe is None or self.globe.width != globe_w or self.globe.height != globe_h:
-            print(self.term.home + self.term.clear, end="", flush=True)
-            self.globe = Globe(globe_w, globe_h)
-            for lat, lon, lbl in self.test_locations:
-                self.globe.add_attack(lat, lon, lbl)
-
-        rotation = self.get_rotation()
-        rainbow  = self.theme.get("rainbow",  False)
-        skittles = self.theme.get("skittles", False)
-
-        if self.netscan_mode:
-            globe_screen = self.render_netscan_panel(globe_w, globe_h)
-            title        = " Net Scan "
-        elif self.operator_mode:
-            globe_screen = self.render_operator_panel(globe_w, globe_h)
-            title        = " Operator Mode "
-        elif self.death_star_mode:
-            globe_screen = self.render_death_star(globe_w, globe_h, rotation, rainbow, skittles)
-            title        = " Death Star "
-        elif self.ids_mode:
-            globe_screen = self.render_ids_panel(globe_w, globe_h)
-            title        = "Intrusion Detection System"
-        elif self.arp_posion_mode:
-            globe_screen = self.render_arp_poison_panel(globe_w, globe_h)
-            title        = "ARP Cache Poison"
-        elif self.mass_mode:
-            globe_screen = self.render_mass_panel(globe_w, globe_h)
-            title        = " Mass IP Scanner "
+    def _panel_ids(self, p):
+        ids = self.ids_panel
+        if ids.scanning:
+            st, role = "Monitoring", "accent"
+        elif ids.scan_complete:
+            st, role = "Terminated", "bad"
         else:
-            self.globe.lighting  = self.lighting
-            self.globe.plus_mode = self.plus_mode
-            globe_screen = self.globe.render(rotation, rainbow, skittles)
-            title        = " Attack Globe "
+            st, role = "Standby", "dim"
 
-        base = self._RGB.get(self.theme["globe"], (0, 255, 65))
+        alerts = getattr(ids, "alerts", []) or []
+        p.state(st, role, busy=ids.scanning)
+        p.field("Subnet",  ids.subnet or "auto-detect")
+        p.field("Devices", str(len(ids.current_devices)))
+        p.field("Alerts",  (str(len(alerts)), "warn" if alerts else "dim"))
+        p.gap()
+        p.rule()
 
-        def _mk(r, g, b):
-            code = rgb(max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b)))
-            return lambda s: code + str(s) + RESET
+        if not alerts:
+            p.say("waiting for results…" if ids.scanning else "no alerts yet", "dim")
+            return
+        for a in alerts[-max(1, p.left):]:
+            line  = a.split("\n")[0]
+            dot   = ("bad"  if "[X]" in line else "warn" if "[!]" in line else
+                     "ok"   if "[+]" in line else "paper")
+            clean = line.replace("[!]", "").replace("[+]", "").replace("[X]", "").strip()
+            p.say(clean, "paper", dot=dot)
 
-        def _shade(f):
-            return _mk(int(base[0] * f), int(base[1] * f), int(base[2] * f))
+    def _panel_arp(self, p):
+        ap = self.arp_poison_panel
+        if ap.active:
+            st, role = "Poisoning", "bad"
+        elif ap.inactive:
+            st, role = "Disengaged", "dim"
+        else:
+            st, role = "Armed", "warn"
 
-        def _lift(f):
-            return _mk(int(base[0] + (255 - base[0]) * f),
-                       int(base[1] + (255 - base[1]) * f),
-                       int(base[2] + (255 - base[2]) * f))
+        p.state(st, role, busy=ap.active)
+        p.field("Router", ap.router_ip or "auto-detect")
+        p.field("Target", getattr(ap, "target_ip", None) or "none")
+        p.gap()
 
-        accent = self.get_color(self.theme["globe"])
-        paper  = _lift(0.62)
-        dim    = _shade(0.66)
-        faint  = _shade(0.34)
+        if self.arp_input_mode:
+            self._draw_iface_picker(p, getattr(ap, "iface_infos", []), self.arp_input_buffer)
+            return
 
-        def box_top(w, ttl):
-            t    = f" {ttl} "
-            fill = max(0, w - len(t) - 3)
-            return faint("╭─") + dim(t) + faint("─" * fill + "╮")
+        p.rule()
+        resp = getattr(ap, "response", [])
+        if isinstance(resp, dict):
+            resp = list(resp.values())
+        if not resp:
+            p.say("deploying payload…" if ap.active else "no response yet", "dim")
+            return
+        for a in resp[-max(1, p.left):]:
+            p.say(str(a).split("\n")[0], "paper", dot="ok")
 
-        out = ["\033[?25l", self.term.home]
+    def _panel_mass(self, p):
+        ms  = self.mass_scanner
+        st_ = ms.status
+        if self.mass_input_mode:
+            st, role = "Awaiting target", "warn"
+        elif ms.scanning:
+            st, role = "Scanning", "accent"
+        elif ms.scan_done:
+            st, role = "Complete", "ok"
+        else:
+            st, role = "Idle", "dim"
 
-        out.append(self.term.move(0, 0) + box_top(globe_w, title.strip()))
+        p.state(st, role, busy=ms.scanning)
+        p.field("Target",  ms.country or "random public IPv4")
+        p.field("Scanned", f"{st_['Scanned']:,}")
+        p.field("Online",  (f"{st_['Online']:,}", "ok"))
+        p.field("Errors",  (f"{st_['Errors']:,}", "dim"))
+        p.gap()
 
-        for y in range(1, globe_h + 1):
-            out.append(self.term.move(y, 0)           + faint("│"))
-            out.append(self.term.move(y, globe_w - 1) + faint("│"))
+        if self.mass_input_mode:
+            opts = self._mass_options()
+            n    = len(opts)
+            self.mass_pick_index = min(self.mass_pick_index, max(0, n - 1))
+            q    = self.mass_input_buffer
+            pos  = f"{self.mass_pick_index + 1}/{n}" if n else "0/0"
+            p.line(("↑↓ move  ·  type to filter  ·  Enter start  ·  Esc back", "dim"))
+            p.rule()
+            p.line(("filter  ", "dim"),
+                   ((q + "█") if q else f"(all {len(self._mass_all())} targets)",
+                    "paper" if q else "faint"),
+                   ("   " + pos, "faint"))
+            rows = [(name, (code.upper() if code else "random")) for code, name in opts]
+            self._draw_scroll_list(p, rows, self.mass_pick_index,
+                                   empty=f"no match — Enter to use “{q}” as a range")
+            return
 
-        gc     = self.get_color(self.theme["globe"])
-        gc_dim = self.get_color(self.theme["globe"], dim=True)
+        p.rule()
+        found = st_["Found"]
+        if not found:
+            p.say("scanning…" if ms.scanning else "no hits yet", "dim")
+            return
+        for ip, port in found[-max(1, p.left):]:
+            p.line((pad(ip, 20), "paper"), (f":{port}", "accent"))
 
-        panel_mode = (self.netscan_mode or self.operator_mode or self.ids_mode
-                      or self.arp_posion_mode or self.mass_mode)
-        role_map   = {ACCENT: accent, PAPER: paper, DIM: dim, FAINT: faint,
-                      OK: self.get_color("ok"), WARN: self.get_color("warn"),
-                      BAD: self.get_color("bad")}
+    def _panel_probe(self, p):
+        pr = self.prober
+        if self.probe_input_mode:
+            st, role = "Awaiting target", "warn"
+        elif pr.scanning:
+            st, role = "Probing", "accent"
+        elif pr.scan_done:
+            st, role = "Complete", "ok"
+        else:
+            st, role = "Idle", "dim"
 
-        for y, row in enumerate(globe_screen):
-            line = []
-            for x in range(min(len(row), globe_w - 2)):
-                ch, cidx, shaded = row[x]
+        p.state(st, role, busy=pr.scanning)
+        p.field("Target", pr.source or "—")
+        p.field("Hosts",  f"{pr.done_hosts}/{len(pr.targets)}")
+        p.field("Open",   (f"{pr.online}", "ok"))
+        p.field("Errors", (f"{pr.errors}", "dim"))
+        p.gap()
+
+        if self.probe_input_mode:
+            p.line(("Target", "dim"))
+            p.rule()
+            p.field("single", "scanme.nmap.org   192.0.2.10   10.0.0.1")
+            p.field("batch",  "hosts.txt  (one host per line)")
+            p.gap()
+            self._prompt(p, self.probe_input_buffer)
+            return
+
+        if pr.scanning or pr.scan_done:
+            p.bar((pr.scanned / pr.total) if pr.total else 0.0)
+        p.rule()
+        found = pr.found
+        if found:
+            for host, port, service in found[-max(1, p.left):]:
+                p.line((pad(fit(host, 21), 22), "paper"), (pad(str(port), 7), "accent"), (service, "dim"))
+        elif pr.scan_done:
+            p.say("no open ports found", "dim")
+        else:
+            p.say("probing…" if pr.scanning else "no results yet", "dim")
+        if pr.out and p.left > 1:
+            p.gap()
+            p.field("Saved", (pr.out, "dim"))
+
+    def _module_statuses(self):
+        """Live one-line status for every other module, for the Operator panel."""
+        ns = self.netscan
+        with ns._lock:
+            nres = len(ns.results)
+        ids = self.ids_panel
+        ia  = len(getattr(ids, "alerts", []) or [])
+        ap  = self.arp_poison_panel
+        ms  = self.mass_scanner
+        pr  = self.prober
+        hits = len(ms.status.get("Found") or [])
+
+        rows = []
+        if ns.scanning:      rows.append(("Net Scan",   "scanning",              "accent", True))
+        elif ns.scan_done:   rows.append(("Net Scan",   f"{nres} hosts",         "ok",     False))
+        else:                rows.append(("Net Scan",   "ready",                 "dim",    False))
+
+        if ids.scanning:        rows.append(("IDS",     f"monitoring · {ia} alerts" if ia else "monitoring", "accent", True))
+        elif ids.scan_complete: rows.append(("IDS",     "terminated",            "bad",    False))
+        else:                   rows.append(("IDS",     "standby",               "dim",    False))
+
+        if ap.active:                        rows.append(("ARP Poison", "poisoning",  "bad",  True))
+        elif getattr(ap, "inactive", False): rows.append(("ARP Poison", "disengaged", "dim",  False))
+        elif self.arp_poison_panel_state:    rows.append(("ARP Poison", "armed",      "warn", False))
+        else:                                rows.append(("ARP Poison", "idle",       "dim",  False))
+
+        if ms.scanning:      rows.append(("Mass IP",    f"scanning · {hits} hits", "accent", True))
+        elif ms.scan_done:   rows.append(("Mass IP",    "complete",              "ok",     False))
+        else:                rows.append(("Mass IP",    "idle",                  "dim",    False))
+
+        if pr.scanning:      rows.append(("Probe",      "probing",               "accent", True))
+        elif pr.scan_done:   rows.append(("Probe",      f"{pr.online} open",     "ok",     False))
+        else:                rows.append(("Probe",      "idle",                  "dim",    False))
+        return rows
+
+    def _panel_operator(self, p):
+        conns = self.log_parser.get_connections()
+        tcp   = sum(1 for c in conns if getattr(c, "protocol", "") == "TCP")
+        udp   = sum(1 for c in conns if getattr(c, "protocol", "") == "UDP")
+
+        threat_map = {"SAFE": 0, "ISP": 0, "CLOUD": 0, "HOSTING": 0, "LOCAL": 0, "UNKNOWN": 0}
+        for c in conns:
+            t = getattr(c, "threat", "UNKNOWN")
+            threat_map[t] = threat_map.get(t, 0) + 1
+
+        ip_cnt, port_cnt = {}, {}
+        for c in conns:
+            ip   = getattr(c, "ip",   "?")
+            port = getattr(c, "port", "?")
+            ip_cnt[ip]     = ip_cnt.get(ip,     0) + 1
+            port_cnt[port] = port_cnt.get(port, 0) + 1
+
+        top_ips   = sorted(ip_cnt.items(),   key=lambda x: -x[1])[:5]
+        top_ports = sorted(port_cnt.items(), key=lambda x: -x[1])[:5]
+        scan_cnt  = sum(1 for c in conns if "SCAN" in getattr(c, "attack_type", ""))
+        trole     = {"SAFE": "ok", "ISP": "ok", "CLOUD": "warn", "HOSTING": "bad",
+                     "UNKNOWN": "bad", "LOCAL": "dim"}
+
+        p.line(("total ", "dim"), (str(len(conns)), "paper"), ("    tcp ", "dim"), (str(tcp), "paper"),
+               ("    udp ", "dim"), (str(udp), "paper"), ("    scans ", "dim"),
+               (str(scan_cnt), "warn" if scan_cnt else "dim"))
+        p.gap()
+        p.line(("Modules", "dim"))
+        p.rule()
+        for name, text, role, busy in self._module_statuses():
+            p.line(("● ", "accent" if busy else role), (f"{name:<12}", "paper"), (text, role))
+        p.gap()
+        p.line(("Threat breakdown", "dim"))
+        p.rule()
+        for k, v in threat_map.items():
+            p.field(k.lower(), (str(v), trole.get(k, "paper")))
+        p.gap()
+        p.line(("Top sources", "dim"))
+        p.rule()
+        if top_ips:
+            for ip, cnt in top_ips:
+                p.line((pad(ip, 18), "paper"), (str(cnt), "dim"))
+        else:
+            p.say("none", "faint")
+        if p.left > 3:
+            p.gap()
+            p.line(("Top ports", "dim"))
+            p.rule()
+            for port, cnt in top_ports:
+                svc = next((getattr(c, "service", "?") for c in conns if getattr(c, "port", "") == port), "?")
+                p.line((pad(f":{port}", 8), "paper"), (pad(fit(svc, 11), 12), "dim"), (str(cnt), "paper"))
+
+
+    # ── Main / side / chrome drawing ──────────────────────────────────────────
+
+    def _paste_grid(self, c, ox, oy, iw, ih, grid):
+        for gy in range(min(len(grid), ih)):
+            Y = oy + gy
+            if not (0 <= Y < c.h):
+                continue
+            row, crow = grid[gy], c.rows[Y]
+            for gx in range(min(len(row), iw)):
+                ch, cidx, shaded = row[gx]
                 if ch == " ":
-                    line.append(" ")
                     continue
+                X = ox + gx
+                if 0 <= X < c.w:
+                    crow[X] = (ch, self._globe_rgb(ch, cidx, shaded), None)
 
-                if panel_mode:
-                    col = role_map.get(cidx, accent)
-                elif rainbow or skittles:
-                    col = self.get_color("", cidx, dim=shaded)
-                elif shaded:
-                    col = gc_dim
-                else:
-                    col = gc
+    def _view_title(self):
+        if self.menu_mode:       return "Modules"
+        if self.operator_mode:   return "Operator"
+        if self.netscan_mode:    return "Net Scan"
+        if self.ids_mode:        return "Intrusion Detection"
+        if self.arp_posion_mode: return "ARP Cache Poison"
+        if self.mass_mode:       return "Mass IP Scanner"
+        if self.probe_mode:      return "Probe"
+        if self.death_star_mode: return "Death Star"
+        return "Attack Globe"
 
-                line.append(col(ch))
+    def _draw_main(self, c, x, y, w, h):
+        pal = self.pal
+        # No frame title: the active header tab is the label (the bracket drops
+        # into the frame), so a title here would collide with it.
+        c.box(x, y, w, h, pal)
 
-            if line:
-                out.append(self.term.move(y + 1, 1) + "".join(line))
+        if self.menu_mode:
+            cx, cy = x + 3, y + 2
+            c.text(cx, cy, "MODULES", pal["accent"])
+            c.text(cx, cy + 1, "─" * (w - 8), pal["faint"])
+            self.modules_menu.index = self.menu_index
+            self.modules_menu.draw(c, cx, cy + 3, w - 7, pal, pitch=2)
+            c.text(x + w - len(CREDIT) - 4, y + h - 1, f" {CREDIT} ", pal["dim"])
+            return
 
-        out.append(self.term.move(globe_h + 1, 0) +
-                   faint("╰" + "─" * (globe_w - 2) + "╯"))
+        panel = (self.operator_mode or self.netscan_mode or self.ids_mode
+                 or self.arp_posion_mode or self.mass_mode or self.probe_mode)
 
-        # ── Right panel: Live Feed ────────────────────────────────────────────
-        feed_x = globe_w + 2
-        feed_w = max(20, self.term.width - feed_x - 1)
-        feed_h = self.term.height // 2 - 2
+        if not panel:
+            iw, ih = w - 2, h - 2
+            ox, oy = x + 1, y + 1
+            rotation = self.get_rotation()
+            rainbow  = self.theme.get("rainbow",  False)
+            skittles = self.theme.get("skittles", False)
+            if self.death_star_mode:
+                grid = self.render_death_star(iw, ih, rotation, rainbow, skittles)
+            else:
+                if self.globe is None or self.globe.width != iw or self.globe.height != ih:
+                    self.globe = Globe(iw, ih)
+                    for lat, lon, lbl in self.test_locations:
+                        self.globe.add_attack(lat, lon, lbl)
+                self.globe.lighting  = self.lighting
+                self.globe.plus_mode = self.plus_mode
+                grid = self.globe.render(rotation, rainbow, skittles, self._globe_pulse(rotation))
+            self._paste_grid(c, ox, oy, iw, ih, grid)
+            return
 
-        for y in range(1, feed_h):
-            out.append(self.term.move(y, feed_x + 1) + " " * (feed_w - 2))
+        p = Pane(c, x + 3, y + 2, w - 6, h - 3, pal, time.time())
+        if self.operator_mode:   self._panel_operator(p)
+        elif self.netscan_mode:  self._panel_netscan(p)
+        elif self.ids_mode:      self._panel_ids(p)
+        elif self.arp_posion_mode: self._panel_arp(p)
+        elif self.mass_mode:     self._panel_mass(p)
+        elif self.probe_mode:    self._panel_probe(p)
 
-        out.append(self.term.move(0, feed_x) + box_top(feed_w, "Live Feed"))
-        out.append(self.term.move(feed_h, feed_x) + faint("╰" + "─" * (feed_w - 2) + "╯"))
-        for y in range(1, feed_h):
-            out.append(self.term.move(y, feed_x)              + faint("│"))
-            out.append(self.term.move(y, feed_x + feed_w - 1) + faint("│"))
+    def _draw_feed(self, c, x, y, w, h):
+        pal = self.pal
+        c.box(x, y, w, h, pal, "Live Feed")
+        p  = Pane(c, x + 2, y + 1, w - 4, h - 2, pal, time.time())
+        cw = p.w
 
-        cw = feed_w - 3
+        show_src  = cw >= 24
+        show_port = cw >= 31
+        show_cc   = cw >= 34
+        show_th   = cw >= 42
 
-        def threat_col(t):
-            return (self.get_color("ok")   if t in ("SAFE", "ISP") else
-                    self.get_color("warn") if t == "CLOUD"          else
-                    self.get_color("bad")  if t in ("HOSTING", "UNKNOWN") else
-                    paper)
+        hdr = "  " + f"{'time':<8}"
+        if show_src:  hdr += " " + f"{'source':<15}"
+        if show_port: hdr += " " + f"{'port':<6}"
+        if show_cc:   hdr += " " + f"{'cc':<2}"
+        if show_th:   hdr += " " + f"{'threat':<7}"
+        p.line((fit(hdr, cw), "dim"))
 
-        show_ip     = cw >= 26
-        show_port   = cw >= 33
-        show_cc     = cw >= 36
-        show_threat = cw >= 44
-
-        hdr = "  " + f"{'Time':<8}"
-        if show_ip:     hdr += " " + f"{'Source':<15}"
-        if show_port:   hdr += " " + f"{'Port':<6}"
-        if show_cc:     hdr += " " + f"{'CC':<2}"
-        if show_threat: hdr += " " + f"{'Threat':<7}"
-        out.append(self.term.move(1, feed_x + 1) + dim(hdr[:cw]))
-
-        conns = self.log_parser.get_connections()[-feed_h:]
-
+        conns = self.log_parser.get_connections()
         if not conns:
             reason = {
                 "permission": "Log found but not readable - run as admin (see README)",
@@ -796,45 +874,44 @@ class Dashboard:
             }.get(self.log_error,
                   "Monitoring - waiting for blocked traffic" if self.use_real_logs
                   else "No live log - see README to enable")
-            out.append(self.term.move(3, feed_x + 1) + dim(reason[:cw]))
-            out.append(self.term.move(5, feed_x + 1) +
-                       faint(f"Last check {time.strftime('%H:%M:%S')}"[:cw]))
+            p.gap()
+            p.say(reason, "dim")
+            if p.left > 1:
+                p.gap()
+                p.line((f"Last check {time.strftime('%H:%M:%S')}", "faint"))
+            return
 
-        row_y = 2
-        for conn in conns:
-            if row_y >= feed_h - 1:
-                break
-
+        for conn in conns[-max(1, p.left):]:
             t      = getattr(conn, "threat", "UNKNOWN")
-            tcol   = threat_col(t)
+            role   = self._threat_role(t)
             ts     = getattr(conn, "timestamp", "")
-            time_s = ts.split()[-1][:8] if ts.split() else "--------"
+            parts  = ts.split()
+            time_s = parts[-1][:8] if parts else "--------"
             ip_s   = getattr(conn, "ip", "?")[:15]
             port_s = f":{getattr(conn, 'port', '?')}"[:6]
             cc_s   = getattr(conn, "country", "??")[:2]
 
-            seg = [tcol("●") + " " + dim(f"{time_s:<8}")]
-            if show_ip:     seg.append(" " + paper(f"{ip_s:<15}"))
-            if show_port:   seg.append(" " + paper(f"{port_s:<6}"))
-            if show_cc:     seg.append(" " + dim(f"{cc_s:<2}"))
-            if show_threat: seg.append(" " + tcol(f"{t:<7}"))
-            out.append(self.term.move(row_y, feed_x + 1) + "".join(seg))
-            row_y += 1
+            segs = [("● ", role), (f"{time_s:<8}", "dim")]
+            if show_src:  segs.append((f" {ip_s:<15}", "paper"))
+            if show_port: segs.append((f" {port_s:<6}", "paper"))
+            if show_cc:   segs.append((f" {cc_s:<2}", "dim"))
+            if show_th:   segs.append((f" {t:<7}", role))
+            p.line(*segs)
 
-        # ── Right panel: Stats ────────────────────────────────────────────────
-        stats_y = feed_h + 1
+    def _meter(self, p, label, percent):
+        w    = max(4, p.w - p.LABEL - 7)
+        full = round(w * percent / 100)
+        role = "bad" if percent >= 90 else "warn" if percent >= 75 else "accent"
+        p.line((f"{label:<{p.LABEL}}", "dim"), ("━" * full, role), ("━" * (w - full), "ghost"),
+               (f"{percent:4.0f}%", "paper"))
 
-        for y in range(stats_y + 1, self.term.height - 1):
-            out.append(self.term.move(y, feed_x + 1) + " " * (feed_w - 2))
+    def _draw_system(self, c, x, y, w, h):
+        pal = self.pal
+        c.box(x, y, w, h, pal, "System")
+        p = Pane(c, x + 3, y + 1, w - 5, h - 2, pal, time.time())
+        p.LABEL = 13
 
-        out.append(self.term.move(stats_y, feed_x) + box_top(feed_w, "System"))
-        for y in range(stats_y + 1, self.term.height - 1):
-            out.append(self.term.move(y, feed_x)              + faint("│"))
-            out.append(self.term.move(y, feed_x + feed_w - 1) + faint("│"))
-        out.append(self.term.move(self.term.height - 1, feed_x) +
-                   faint("╰" + "─" * (feed_w - 2) + "╯"))
-
-        sys_info = self.sys_info_cache or {}
+        info = dict(self.sys_info_cache or {})
         try:
             local_ip = socket.gethostbyname(socket.gethostname())
             mac      = ":".join(f"{(uuid.getnode() >> (8*i)) & 0xff:02x}" for i in range(5, -1, -1))
@@ -842,101 +919,183 @@ class Dashboard:
             local_ip = mac = "Unknown"
 
         user = os.environ.get("USERNAME", os.environ.get("USER", "user"))
-        sys_info["System IP"] = local_ip
-        sys_info["MAC Addr"]  = mac
+        p.line((fit(f"{user}@{info.get('Host', '?')}", p.w), "accent"))
+        p.rule()
+        p.field("ip",  local_ip)
+        p.field("mac", mac)
 
-        keys = ["System IP", "MAC Addr", "OS", "Kernel", "Architecture", "BIOS",
-                "Host", "Network", "Terminal", "Resolution", "Motherboard",
-                "CPU", "CPU Load", "CPU Temp", "GPU", "RAM", "Disk", "Uptime"]
-        if sys_info.get("Battery"):
-            keys.append("Battery")
+        for key in ("CPU Load", "RAM", "Disk"):
+            frac = self._pct(info.get(key, ""))
+            if frac is not None and p.left > 0:
+                self._meter(p, key.lower(), frac * 100)
 
-        row     = stats_y + 1
-        uh      = f"{user}@{sys_info.get('Host', '?')}"[:feed_w - 3]
-        label_w = 12
+        for key in ["OS", "Kernel", "Architecture", "Host", "Network", "Terminal",
+                    "Resolution", "CPU", "GPU", "Uptime", "Battery"]:
+            v = info.get(key)
+            if v and p.left > 0:
+                p.field(key.lower(), fit(str(v), max(0, p.w - p.LABEL)))
 
-        out.append(self.term.move(row,     feed_x + 1) + accent(uh))
-        out.append(self.term.move(row + 1, feed_x + 1) + faint("─" * len(uh)))
+    def _draw_header(self, c, w, main, dt):
+        pal, spots = self.pal, []
+        x          = 2
+        if w >= 82:
+            x = c.text(2, 0, "SAURON", pal["accent"]) + 3
 
-        for i, key in enumerate(keys):
-            if row + 2 + i >= self.term.height - 3:
+        for (label, _, _, _), glow in zip(self.tabs.items, self.tabs.glow):
+            spots.append((x - 1, x + len(label) + 2))
+            x = c.text(x, 0, f" {label} ", lerp(pal["dim"], pal["paper"], glow))
+            x += 1
+
+        clock = time.strftime("%H:%M:%S")
+        stat  = "running" if not self.paused else "paused"
+        right = f"● {stat}   {clock}"
+        if x + len(right) + 2 < w:
+            rc = pal["accent"] if not self.paused else pal["warn"]
+            xr = c.text(w - len(right) - 2, 0, "● ", rc)
+            c.text(xr, 0, f"{stat}   {clock}", pal["dim"])
+
+        goal      = spots[self.tabs.index]
+        ease      = min(1, dt * 16)
+        near      = self.mark and all(abs(a - b) < .6 for a, b in zip(self.mark, goal))
+        self.mark = goal if near or not self.mark else tuple(a + (b - a) * ease for a, b in zip(self.mark, goal))
+        left      = round(self.mark[0])
+        rightb    = round(self.mark[1])
+        c.text(left,   0, "┌", pal["accent"])
+        c.text(rightb, 0, "┐", pal["accent"])
+        c.text(left,   1, "┘" + " " * (rightb - left - 1) + "└", pal["accent"])
+
+    def _hints(self):
+        if self.mass_input_mode:
+            return [("↑↓", "Move"), ("PgUp/Dn", "Jump"), ("Type", "Filter"), ("Enter", "Start"), ("Esc", "Back")]
+        if self.netscan_input_mode or self.probe_input_mode or self.arp_input_mode:
+            return [("Enter", "Submit"), ("Esc", "Cancel")]
+        if self.menu_mode:
+            return [("↑↓", "Move"), ("Enter", "Open"), ("←→", "Tabs"), ("Esc", "Back"), ("Q", "Quit")]
+        if self.netscan_mode:
+            return [("S", "Rescan"), ("←→", "Tabs"), ("Esc", "Back"), ("T", "Theme"), ("C", "Keys"), ("Q", "Quit")]
+        if self.ids_mode:
+            return [("I", "Start/Stop"), ("←→", "Tabs"), ("Esc", "Back"), ("T", "Theme"), ("Q", "Quit")]
+        if self.arp_posion_mode:
+            return [("X", "Start/Stop"), ("←→", "Tabs"), ("Esc", "Back"), ("Q", "Quit")]
+        if self.mass_mode:
+            return [("M", "Start/Stop"), ("←→", "Tabs"), ("Esc", "Back"), ("Q", "Quit")]
+        if self.probe_mode:
+            return [("R", "Start/Stop"), ("←→", "Tabs"), ("Esc", "Back"), ("Q", "Quit")]
+        if self.operator_mode:
+            return [("←→", "Tabs"), ("Esc", "Back"), ("T", "Theme"), ("Q", "Quit")]
+        return [("Tab", "Menu"), ("S", "Net"), ("I", "IDS"), ("X", "ARP"), ("M", "Mass"),
+                ("R", "Probe"), ("O", "Ops"), ("D", "Death"), ("A", "Details"),
+                ("T", "Theme"), ("C", "Keys"), ("Space", "Pause"), ("Q", "Quit")]
+
+    def _draw_footer(self, c, w, y):
+        pal   = self.pal
+        right = f"{self.theme['name'].lower()}  v{VERSION}"
+        edge  = w - len(right) - 3
+        x     = 2
+        if self.paused:
+            x = c.text(x, y, "Paused", pal["warn"]) + 3
+        for key, label in self._hints():
+            if x + len(key) + len(label) + 2 > edge:
                 break
-            val  = sys_info.get(key, "N/A")
-            maxv = max(3, feed_w - 3 - label_w - 1)
-            if len(val) > maxv:
-                val = val[:maxv - 1] + "…"
-            out.append(self.term.move(row + 2 + i, feed_x + 1) +
-                       dim(f"{key[:label_w]:<{label_w}} ") + paper(val))
+            x = c.text(x, y, f"{key})", pal["paper"])
+            x = c.text(x + 1, y, label, pal["dim"]) + 2
+        c.text(w - len(right) - 2, y, right, pal["dim"])
 
-        # Status bar
-        running = not self.paused
-        dotcol  = accent if running else self.get_color("bad")
-        label   = "Running" if running else "Paused"
-        hint    = "   ·   [C] Legend"
-        ver_txt = f"v{VERSION}"
-        left    = dotcol("● ") + paper(label) + dim(hint)
-        pad_w   = (feed_w - 3) - 2 - len(label) - len(hint) - len(ver_txt)
-        tail    = (" " * pad_w) + faint(ver_txt) if pad_w >= 1 else ""
+    def _draw_attack(self, c, main, H):
+        conns = self.log_parser.get_connections()
+        if not conns:
+            return
+        l   = conns[-1]
+        pal = self.pal
+        lines = [
+            f"IP        {getattr(l, 'ip', '?')}",
+            f"Location  {getattr(l, 'city', '?')}, {getattr(l, 'country_full', '?')} ({getattr(l, 'country', '??')})",
+            f"ISP       {getattr(l, 'isp', '?')}",
+            "",
+            f"Port      {getattr(l, 'port', '?')} ({getattr(l, 'service', '?')})",
+            f"Protocol  {getattr(l, 'protocol', '?')}",
+            f"Time      {getattr(l, 'timestamp', '?')}",
+            "",
+            f"Threat    {getattr(l, 'threat', '?')}",
+            f"Type      {getattr(l, 'attack_type', '?')}",
+            f"Count     {getattr(l, 'count', 1)}",
+        ]
+        cw = min(56, main - 6)
+        ch = len(lines) + 4
+        x  = max(1, (main - cw) // 2)
+        y  = 2
+        c.fill(x - 1, y, cw + 2, ch)
+        c.box(x, y, cw, ch, pal, "Attack Details", "A close")
+        for i, ln in enumerate(lines):
+            c.text(x + 3, y + 2 + i, fit(ln, cw - 6), pal["paper"] if ln else pal["dim"])
 
-        out.append(self.term.move(self.term.height - 2, feed_x + 1) + left + tail)
+    def _draw_keys(self, c, main, H):
+        pal  = self.pal
+        keys = [
+            ("S I X",  "Open Net / IDS / ARP"),
+            ("M R O",  "Mass / Probe / Operator"),
+            ("↑↓ ←→",  "Navigate  ·  switch tab"),
+            ("Enter",  "Open, start"),
+            ("Esc",    "Back to globe"),
+            ("Tab",    "Modules menu"),
+            ("D",      "Death Star"),
+            ("A",      "Attack details"),
+            ("L  P",   "Lighting  ·  plus globe"),
+            ("T",      "Next theme"),
+            ("Space",  "Pause rotation"),
+            ("Q",      "Quit"),
+        ]
+        cw = 46
+        ch = len(keys) + 4
+        x  = max(1, (main - cw) // 2)
+        y  = max(1, (H - ch) // 2)
+        c.fill(x - 1, y, cw + 2, ch)
+        c.box(x, y, cw, ch, pal, "Keys", "C close")
+        for i, (k, label) in enumerate(keys):
+            c.text(x + 4,  y + 2 + i, k,     pal["accent"])
+            c.text(x + 16, y + 2 + i, label, pal["paper"])
 
-        # ── Legend bar ────────────────────────────────────────────────────────
-        legend_y = globe_h - 1
-        if self.show_legend:
-            legend = ("Space Pause   ·   A Details   ·   C Legend   ·   D DeathStar   ·   "
-                      "I IDS   ·   L Light   ·   M MassIP   ·   P Plus   ·   S NetScan   ·   "
-                      "T Theme   ·   O Operator   ·   X Poison   ·   Q Quit")
-            out.append(self.term.move(legend_y, 1) +
-                       dim(legend[:globe_w - 2].center(globe_w - 2)))
-        else:
-            out.append(self.term.move(legend_y, 1) + " " * (globe_w - 2))
+    # ── Frame assembly ────────────────────────────────────────────────────────
 
-        # Attack detail overlay
+    def render(self, dt=0.0):
+        term = self.term
+        W, H = term.width, term.height
+        pal  = self.pal
+        c    = Canvas(W, H, pal["bg"])
+
+        if W < 70 or H < 20:
+            msg = f"Sauron needs 70 x 20 — this window is {W} x {H}"
+            c.text(max(0, (W - len(msg)) // 2), H // 2, msg, pal["paper"])
+            self._flush(c)
+            return
+
+        main_w = max(44, int(W * 0.62))
+        side_w = W - main_w - 1
+        body_h = H - 2                     # boxes occupy rows 1 .. H-2
+        feed_h = max(6, body_h // 2)
+        sys_h  = body_h - feed_h
+        sx     = main_w + 1
+
+        self._draw_main(c, 0, 1, main_w, body_h)
+        self._draw_feed(c, sx, 1, side_w, feed_h)
+        self._draw_system(c, sx, 1 + feed_h, side_w, sys_h)
+
+        self._draw_header(c, W, main_w, dt)
+        self._draw_footer(c, W, H - 1)
+
         if self.show_attack_details:
-            all_c = self.log_parser.get_connections()
-            if all_c:
-                latest = all_c[-1]
-                pw     = min(feed_w - 4, 50)
-                px, py = feed_x + 2, 2
-                pc     = self.term.bright_cyan
+            self._draw_attack(c, main_w, H)
+        if self.show_legend:
+            self._draw_keys(c, main_w, H)
 
-                for cy2 in range(py, py + 16):
-                    out.append(self.term.move(cy2, px) + self.term.on_black + " " * pw + RESET)
+        self._flush(c)
 
-                out.append(self.term.move(py, px) +
-                           self.term.on_black +
-                           pc("┌─ Attack Details " + "─" * (pw - 19) + "┐") + RESET)
-
-                details = [
-                    f"IP: {latest.ip}",
-                    (f"Location: {getattr(latest,'city','?')}, "
-                     f"{getattr(latest,'country_full','?')} ({getattr(latest,'country','??')})"),
-                    f"ISP: {getattr(latest,'isp','?')}", "",
-                    f"Port: {latest.port} ({getattr(latest,'service','?')})",
-                    f"Protocol: {latest.protocol}",
-                    f"Time: {getattr(latest,'timestamp','?')}", "",
-                    f"Threat: {getattr(latest,'threat','?')}",
-                    f"Type: {getattr(latest,'attack_type','?')}",
-                    f"Count: {getattr(latest,'count',1)}", "",
-                ]
-
-                for di, dl in enumerate(details):
-                    padl = f" {dl[:pw-4]:<{pw-4}} "
-                    out.append(self.term.move(py + 1 + di, px) +
-                               self.term.on_black +
-                               pc("│") + self.term.white(padl) + pc("│") + RESET)
-
-                bot = py + len(details) + 1
-                out.append(self.term.move(bot, px) +
-                           self.term.on_black + pc("└" + "─" * (pw - 2) + "┘") + RESET)
-                out.append(self.term.move(bot + 1, px) +
-                           self.term.on_black +
-                           self.term.bright_yellow(" Press [A] to close ".center(pw)) + RESET)
-
-        out.append(self.term.move(self.term.height - 1, self.term.width - 1))
-        out.append("\033[?25l")
-        sys.stdout.write("".join(out))
-        sys.stdout.flush()
+    def _flush(self, c):
+        out = c.diff(self._prev, self.truecolor)
+        if out:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        self._prev = c
 
 
     # ── Background threads ────────────────────────────────────────────────────
@@ -948,6 +1107,12 @@ class Dashboard:
             except Exception:
                 pass
             time.sleep(self.sys_info_interval)
+
+    def tick(self, dt):
+        self.tabs.index  = self._header_tab_index()
+        self.tabs.tick(dt)
+        self.modules_menu.index = self.menu_index
+        self.modules_menu.tick(dt)
 
     def handle_input(self):
         with self.term.cbreak():
@@ -970,48 +1135,13 @@ class Dashboard:
                         self.arp_input_mode               = False
                         self.arp_input_buffer             = ""
                         self.arp_poison_panel.input_ready = True
+                    elif key.code == self.term.KEY_ESCAPE:
+                        self.arp_input_buffer = ""
+                        self._back_to_globe()
                     elif key.code == self.term.KEY_BACKSPACE:
                         self.arp_input_buffer = self.arp_input_buffer[:-1]
                     elif not key.is_sequence:
                         self.arp_input_buffer += str(key)
-                    continue
-                if self.ip_country_mode:
-                    if key.code == self.term.KEY_ESCAPE:
-                        self.ip_country_mode = False
-                        self.ip_scan_state   = 1   
-                    elif key.code == self.term.KEY_LEFT and self.ip_country_options:
-                        self.ip_country_index = (
-                            self.ip_country_index - 1
-                        ) % len(self.ip_country_options)
-                    elif key.code == self.term.KEY_RIGHT and self.ip_country_options:
-                        self.ip_country_index = (
-                            self.ip_country_index + 1
-                        ) % len(self.ip_country_options)
-                    elif key.code == self.term.KEY_ENTER and self.ip_country_options:
-                        self.ip_selected_country = self.ip_country_options[self.ip_country_index]
-                        self.ip_country_mode = False
-                        self.ip_input_mode = "ip_threads"
-                        self.ip_input_buffer = ""
-                    continue
-
-                # ── IP scan thread-count input intercept ──────────────────────
-                if self.ip_input_mode == "ip_threads":
-                    if key.code == self.term.KEY_ENTER:
-                        raw     = self.ip_input_buffer.strip()
-                        threads = int(raw) if raw.isdigit() and int(raw) > 0 else 250
-                        self.ip_input_mode   = False
-                        self.ip_input_buffer = ""
-                        blocks = self.ip_scan_panel.blocks_for_country(self.ip_selected_country)
-                        self.ip_scan_panel.start(threads=threads, blocks=blocks)
-
-                    elif key.code == self.term.KEY_ESCAPE:
-                        self.ip_input_mode   = False
-                        self.ip_input_buffer = ""
-                        self.ip_scan_state   = 1   # back to open-but-idle
-                    elif key.code == self.term.KEY_BACKSPACE:
-                        self.ip_input_buffer = self.ip_input_buffer[:-1]
-                    elif not key.is_sequence:
-                        self.ip_input_buffer += str(key)
                     continue
 
                 if self.netscan_input_mode:
@@ -1031,8 +1161,8 @@ class Dashboard:
                             self.netscan.scan_done = False
                         self.netscan.start_scan()
                     elif key.code == self.term.KEY_ESCAPE:
-                        self.netscan_input_mode   = False
                         self.netscan_input_buffer = ""
+                        self._back_to_globe()
                     elif key.code == self.term.KEY_BACKSPACE:
                         self.netscan_input_buffer = self.netscan_input_buffer[:-1]
                     elif not key.is_sequence:
@@ -1040,10 +1170,16 @@ class Dashboard:
                     continue
 
                 if self.mass_input_mode:
+                    opts = self._mass_options()
+                    last = max(0, len(opts) - 1)
                     if key.code == self.term.KEY_ENTER:
-                        raw = self.mass_input_buffer.strip()
+                        raw         = self.mass_input_buffer.strip()
+                        looks_range = ("/" in raw) or (raw.count(".") >= 2)
+                        if opts and not looks_range:
+                            raw = opts[min(self.mass_pick_index, last)][0]   # code, or "" = random
                         self.mass_input_mode   = False
                         self.mass_input_buffer = ""
+                        self.mass_pick_index   = 0
                         self.mass_scanner.save = True
                         cblocks = self.mass_scanner.blocks_for_country(raw) if raw else []
                         if cblocks:
@@ -1058,18 +1194,84 @@ class Dashboard:
                                 self.mass_scanner.country = None
                                 self.mass_scanner.start()
                     elif key.code == self.term.KEY_ESCAPE:
-                        self.mass_input_mode   = False
                         self.mass_input_buffer = ""
-                        self.mass_mode         = False
+                        self.mass_pick_index   = 0
+                        self._back_to_globe()
+                    elif key.code == self.term.KEY_UP:
+                        self.mass_pick_index = max(0, self.mass_pick_index - 1)
+                    elif key.code == self.term.KEY_DOWN:
+                        self.mass_pick_index = min(last, self.mass_pick_index + 1)
+                    elif key.code == self.term.KEY_PGUP:
+                        self.mass_pick_index = max(0, self.mass_pick_index - 10)
+                    elif key.code == self.term.KEY_PGDOWN:
+                        self.mass_pick_index = min(last, self.mass_pick_index + 10)
+                    elif key.code == self.term.KEY_HOME:
+                        self.mass_pick_index = 0
+                    elif key.code == self.term.KEY_END:
+                        self.mass_pick_index = last
                     elif key.code == self.term.KEY_BACKSPACE:
                         self.mass_input_buffer = self.mass_input_buffer[:-1]
+                        self.mass_pick_index   = 0
                     elif not key.is_sequence:
                         self.mass_input_buffer += str(key)
+                        self.mass_pick_index   = 0
+                    continue
+
+                if self.probe_input_mode:
+                    if key.code == self.term.KEY_ENTER:
+                        raw = self.probe_input_buffer.strip()
+                        self.probe_input_mode   = False
+                        self.probe_input_buffer = ""
+                        targets, path = self.prober.parse_targets(raw)
+                        if targets:
+                            label = path.name if path else ", ".join(targets[:3]) + ("…" if len(targets) > 3 else "")
+                            self.prober.start(targets, csv_path=path, source=label)
+                        else:
+                            self.probe_mode = False
+                    elif key.code == self.term.KEY_ESCAPE:
+                        self.probe_input_buffer = ""
+                        self._back_to_globe()
+                    elif key.code == self.term.KEY_BACKSPACE:
+                        self.probe_input_buffer = self.probe_input_buffer[:-1]
+                    elif not key.is_sequence:
+                        self.probe_input_buffer += str(key)
+                    continue
+
+                if self.menu_mode:
+                    if key.code == self.term.KEY_UP:
+                        self.menu_index = (self.menu_index - 1) % len(self.menu_items)
+                    elif key.code == self.term.KEY_DOWN:
+                        self.menu_index = (self.menu_index + 1) % len(self.menu_items)
+                    elif key.code == self.term.KEY_LEFT:
+                        self._switch_tab(-1)
+                    elif key.code == self.term.KEY_RIGHT:
+                        self._switch_tab(1)
+                    elif key.code == self.term.KEY_ENTER:
+                        self._menu_activate()
+                    elif key.code == self.term.KEY_TAB:
+                        self.menu_mode = False
+                    elif key.code == self.term.KEY_ESCAPE:
+                        self._back_to_globe()
+                    elif k == "q":
+                        self.running = False
+                    else:
+                        for idx, item in enumerate(self.menu_items):
+                            if item[2] and item[2].lower() == k:
+                                self.menu_index = idx
+                                self._menu_activate()
+                                break
                     continue
 
                 # ── Normal key handling ───────────────────────────────────────
-                if k in ("q",) or key.code == self.term.KEY_ESCAPE:
+                if k == "q":
                     self.running = False
+                elif key.code == self.term.KEY_ESCAPE:
+                    if (self.netscan_mode or self.operator_mode or self.ids_mode
+                            or self.arp_posion_mode or self.mass_mode or self.probe_mode
+                            or self.death_star_mode):
+                        self._back_to_globe()
+                    else:
+                        self.running = False
 
                 elif key == " ":
                     if self.paused:
@@ -1087,11 +1289,20 @@ class Dashboard:
                 elif k == "d": self.death_star_mode     = not self.death_star_mode
                 elif k == "a": self.show_attack_details = not self.show_attack_details
 
+                elif key.code == self.term.KEY_TAB:
+                    self.menu_mode = True
+
+                elif key.code == self.term.KEY_LEFT:
+                    self._switch_tab(-1)
+                elif key.code == self.term.KEY_RIGHT:
+                    self._switch_tab(1)
+
                 elif k == "o":
                     self.operator_mode = not self.operator_mode
                     if self.operator_mode:
                         self.netscan_mode = False
                         self.mass_mode    = False
+                        self.probe_mode   = False
 
                 elif k == "i":
                     if self.ids_panel_state == 0:       # open panel
@@ -1100,6 +1311,7 @@ class Dashboard:
                         self.netscan_mode             = False
                         self.operator_mode            = False
                         self.mass_mode                = False
+                        self.probe_mode               = False
                         self.ids_panel.stop_requested = False
                         self.ids_panel.scanning       = False
                         self.ids_panel.scan_complete  = False
@@ -1129,7 +1341,7 @@ class Dashboard:
                         self.arp_poison_panel.active         = False
                         self.arp_poison_panel.inactive       = False
                         self.arp_poison_panel.stop_requested = False
-                        self.ids_mode = self.netscan_mode = self.operator_mode = self.mass_mode = False
+                        self.ids_mode = self.netscan_mode = self.operator_mode = self.mass_mode = self.probe_mode = False
 
                     elif self.arp_poison_panel_state == 1:  # arm — enter input mode, start thread
                         self.arp_poison_panel_state          = 2
@@ -1137,6 +1349,7 @@ class Dashboard:
                         self.arp_poison_panel.inactive       = False
                         self.arp_poison_panel.stop_requested = False
                         self.arp_poison_panel.input_ready    = False
+                        self.arp_poison_panel.refresh_interfaces()
                         self.arp_input_mode                  = True
                         self.arp_input_buffer                = ""
                         threading.Thread(target=self.arp_poison_panel.cache_poison,
@@ -1162,6 +1375,7 @@ class Dashboard:
                         self.ids_mode        = False
                         self.arp_posion_mode = False
                         self.mass_mode       = False
+                        self.probe_mode      = False
                         self._open_netscan_picker()
                     elif not self.netscan.scanning:
                         self._open_netscan_picker()
@@ -1173,40 +1387,31 @@ class Dashboard:
                         self.operator_mode   = False
                         self.ids_mode        = False
                         self.arp_posion_mode = False
+                        self.probe_mode      = False
                         if not self.mass_scanner.scanning:
                             self._open_mass_picker()
                     elif self.mass_scanner.scanning:
                         self.mass_scanner.scanning = False
                     else:
-                        self.mass_mode = False
+                        self._open_mass_picker()
 
-                elif k == "m":
-                    if self.ip_scan_state == 0:             # open panel
-                        self.ip_scan_state = 1
-                        self.ip_scan_mode  = True
-                        self.ids_mode = self.netscan_mode = self.operator_mode = False
+                elif k == "r":
+                    if not self.probe_mode:
+                        self.probe_mode      = True
+                        self.netscan_mode    = False
+                        self.operator_mode   = False
+                        self.ids_mode        = False
+                        self.arp_posion_mode = False
+                        self.mass_mode       = False
+                        if not self.prober.scanning:
+                            self.probe_input_mode   = True
+                            self.probe_input_buffer = ""
+                    elif self.prober.scanning:
+                        self.prober.stop()
+                    else:
+                        self.probe_mode       = False
+                        self.probe_input_mode = False
 
-                    elif self.ip_scan_state == 1:           # choose country (if any), then prompt threads
-                        if not self.ip_country_options:
-                            self.ip_selected_country = None          # no countries available — scan all
-                            self.ip_scan_state   = 2
-                            self.ip_input_mode   = "ip_threads"
-                            self.ip_input_buffer = ""
-                        else:
-                            self.ip_country_index = 0
-                            self.ip_country_mode  = True
-                            self.ip_scan_state    = 2
-                            # ip_input_mode is set later, once a country is actually chosen (ENTER below)
-
-                    elif self.ip_scan_state == 2:           # stop scan
-                        self.ip_scan_state          = 3
-                        self.ip_scan_panel.scanning = False
-                        self.ip_input_mode          = False
-
-                    elif self.ip_scan_state == 3:           # close panel
-                        self.ip_scan_state           = 0
-                        self.ip_scan_mode            = False
-                        self.ip_scan_panel.scan_done = False
     # ── Main run loop ─────────────────────────────────────────────────────────
 
     def run(self):
@@ -1221,19 +1426,27 @@ class Dashboard:
         threading.Thread(target=self.handle_input,       daemon=True).start()
         threading.Thread(target=self.update_system_info, daemon=True).start()
 
+        self.truecolor = has_truecolor(self.term)
+        self._prev     = None
+
         print("\033[?25l", end="", flush=True)
         print("\033[2J\033[H", end="", flush=True)
 
         with self.term.fullscreen(), self.term.hidden_cursor():
+            last = time.time()
             try:
                 while self.running:
-                    t0    = time.time()
-                    self.render()
-                    sleep = max(0, 0.050 - (time.time() - t0))
+                    now = time.time()
+                    dt  = min(0.25, now - last)
+                    last = now
+                    self.tick(dt)
+                    self.render(dt)
+                    sleep = max(0, 1 / FPS - (time.time() - now))
                     if sleep:
                         time.sleep(sleep)
             except KeyboardInterrupt:
                 pass
             finally:
                 self.running = False
-                print("\033[?25h", end="", flush=True)
+                sys.stdout.write(RESET + "\033[?25h")
+                sys.stdout.flush()

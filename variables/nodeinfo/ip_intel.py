@@ -1,6 +1,12 @@
 
 
 
+import json
+import time
+import urllib.request
+import urllib.error
+
+
 class IPIntelligence:
     """IP geolocation and threat intelligence with TTL-based caching."""
 

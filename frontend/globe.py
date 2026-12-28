@@ -45,11 +45,20 @@ class Globe:
             return sx, sy, True
         return None, None, False
 
-    def render(self, rotation, rainbow_mode=False, skittles_mode=False):
+    def render(self, rotation, rainbow_mode=False, skittles_mode=False, pulse=None):
         screen  = [[(" ", 0, False)] * self.width for _ in range(self.height)]
         density = [[0.0]             * self.width for _ in range(self.height)]
         attack  = [[False]           * self.width for _ in range(self.height)]
         cx, cy  = self.width // 2, self.height // 2
+
+        # Pulsating ripple: a ring that radiates out from the centre and fades as
+        # it reaches the rim (matches the globe on donotsko.github.io). `pulse` is
+        # the wave's progress in [0, 1); None/outside means no ripple right now.
+        ripple_on = pulse is not None and 0.0 < pulse < 1.0
+        if ripple_on:
+            front    = pulse * 1.18            # ring radius as a fraction of globe radius
+            band     = 0.17                    # ring half-width
+            strength = (1.0 - pulse) * 1.5     # crest boost, fades as the wave completes
 
         for lat, lon, _ in self.attacks:
             sx, sy, vis = self.project_3d_to_2d(lat, lon, rotation)
@@ -83,6 +92,11 @@ class Globe:
 
                 if self.radius - 0.5 < dist < self.radius + 0.5:
                     density[y][x] += 0.2
+
+                if ripple_on and dist <= self.radius:
+                    h = 1.0 - abs(dist / self.radius - front) / band
+                    if h > 0.0:
+                        density[y][x] += h * strength
 
         for y in range(self.height):
             for x in range(self.width):

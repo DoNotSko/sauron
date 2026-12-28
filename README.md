@@ -18,7 +18,7 @@ full-screen TUI.
 
 ## Live Demo
 
-**Boot sequence** — the Eye of Sauron
+**Boot sequence** — the Eye of Sauronqqqq
 
 <p align="center">
   <img src="docs/intro.gif" alt="Sauron intro — the Eye ignites, looks around, then stares with a fiery aura" width="820">
@@ -45,8 +45,10 @@ full-screen TUI.
 - **Net Scan Panel** — subnet scanner with interface selection (pick the NIC to scan), hostname, port, and OS detection
 - **ARP Cache Poison** — interface-select ARP / VLAN double-tag MITM panel with armed / disengaged states
 - **Mass IP Scanner** — multithreaded internet port sweep with on-panel **country selection** (enter an ISO code like `US` / `RU` → scans that country's CIDR blocks from the bundled GeoIP dataset), raw CIDR blocks, or random public IPv4 (`M` key)
+- **Probe** — single-IP / batch port prober (`R` key): give it an IP or host, a few comma-separated ones, or a file of hosts, and it scans the common-port set and lists what's open with its service. Batch runs save a CSV next to the host file; every run streams to `database/probe/`
 - **Operator Mode** — detailed stats: top IPs, top ports, protocol breakdown, scan attempts
 - **Attack Detail Overlay** — deep-dive on the latest blocked connection
+- **Menu launcher** — the globe shows a `Tab · Menu` hint; `Tab` opens an arrow-selectable list of every panel (↑ ↓ + `Enter`), or just press a panel's keyword to jump straight to it
 - **7 Themes** — Matrix, Amber, Nord, Dracula, Mono, Rainbow, Skittles
 - **CSV + Markdown Logging** — all attacks and IDS runs saved to `logs/`
 - **Death Star Mode** — prebuilt feature cuz i like star wars
@@ -112,6 +114,7 @@ python3 sauron.py --log-path /var/log/ufw.log  # Custom firewall log path
 
 | Key | Action |
 |-----|--------|
+| `Tab` | Open the menu — arrow-select a panel and `Enter`, or press its keyword; `Tab` returns to the globe |
 | `Space` | Pause / resume globe rotation |
 | `T` | Cycle theme |
 | `D` | Toggle Death Star mode |
@@ -124,7 +127,9 @@ python3 sauron.py --log-path /var/log/ufw.log  # Custom firewall log path
 | `I` | IDS: Open → Start → Stop → Close (4-press cycle) |
 | `X` | ARP poison: Open → Arm → Stop → Close (4-press cycle) |
 | `M` | Mass IP scan: open → enter a country code (`US` / `RU` / …) or CIDR block(s), or blank for random → scan; `M` to stop, again to close |
-| `Q` / `Esc` | Quit |
+| `R` | Probe: open → enter an IP / host, a few (comma-separated), or a file of hosts → scan open ports; `R` to stop, again to close |
+| `Esc` | Back to the globe from any panel (quits when already on the globe) |
+| `Q` | Quit |
 
 ---
 
@@ -279,7 +284,8 @@ sauron/
 ├── modes/
 │   ├── IDS.py                   # Intrusion detection module
 │   ├── netscan.py               # Local subnet scanner
-│   └── ip_scan.py               # Mass IP sweep + country selection (wired to [M])
+│   ├── ip_scan.py               # Mass IP sweep + country selection (wired to [M])
+│   └── probe.py                 # Single-IP / batch port prober (wired to [R])
 ├── variables/
 │   ├── ether/
 │   │   ├── gateway.py           # Gateway / subnet detection

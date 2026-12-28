@@ -97,21 +97,19 @@ def _draw(heat, W, H):
     n = len(RAMP) - 1
     for y in range(H):
         hy = heat[y]
-        s, prev = [], False
+        s, prev = [], None
         for x in range(W):
             h = hy[x]
             if h <= 0.04:
-                if prev is not None:
-                    s.append("\033[0m"); prev = None
                 s.append(" ")
             else:
                 col = _fire(h)
                 if col != prev:
                     s.append(f"\033[38;2;{col[0]};{col[1]};{col[2]}m"); prev = col
                 s.append(RAMP[min(n, int(h / 1.5 * n))])
-        s.append("\033[0m\033[K")
+        s.append("\033[K")
         out.append("".join(s))
-    return "\n".join(out)
+    return out
 
 
 def _check_skip() -> bool:
@@ -123,8 +121,10 @@ def _check_skip() -> bool:
 def boot_animation():
     import shutil
     cols, rows = shutil.get_terminal_size((100, 32))
-    W = max(60, min(cols, 150))
-    H = max(22, min(rows, 46))
+    W  = max(60, min(cols, 200))
+    H  = max(22, min(rows, 60))
+    ox = max(0, (cols - W) // 2)
+    oy = max(0, (rows - H) // 2)
     cx, cy = (W - 1) / 2.0, (H - 1) / 2.0
     ry = H * 0.25
     rx = ry * 3.4
@@ -157,7 +157,7 @@ def boot_animation():
                     best_amp, best_r = amp, 0.2 + age * 0.22
         return best_r, best_amp
 
-    sys.stdout.write("\033[2J\033[?25l")
+    sys.stdout.write("\033[48;2;0;0;0m\033[2J\033[?25l")
     sys.stdout.flush()
     try:
         for idx, (tx, ty, td, ta, tb, hold) in enumerate(sched):
@@ -170,7 +170,10 @@ def boot_animation():
                 blink  += (tb - blink) * 0.55
                 sr, sa = _shock(sf) if stare else (0.0, 0.0)
                 _inject(heat, W, H, cx, cy, rx, ry, lx, ly, dilate, aura, blink, t, sr, sa)
-                sys.stdout.write("\033[H" + _draw(heat, W, H))
+                buf = ["\033[48;2;0;0;0m"]
+                for i, ln in enumerate(_draw(heat, W, H)):
+                    buf.append(f"\033[{oy + i + 1};{ox + 1}H" + ln)
+                sys.stdout.write("".join(buf))
                 sys.stdout.flush()
                 if _check_skip():
                     return
@@ -181,8 +184,22 @@ def boot_animation():
         sys.stdout.write("\033[0m\033[?25h")
         sys.stdout.flush()
 
-    sys.stdout.write("\033[2J\033[H")
-    print("\033[38;2;255;70;24m" + WORDMARK + "\033[0m")
-    print("\033[90m" + "developed by kizzycpt".center(44))
-    print("(concept by ringmst4r)".center(44) + "\033[0m")
+    cols, rows = shutil.get_terminal_size((100, 32))
+    wlines = [ln.rstrip() for ln in WORDMARK.strip("\n").split("\n")]
+    ded    = min((len(ln) - len(ln.lstrip()) for ln in wlines if ln.strip()), default=0)
+    wlines = [ln[ded:] for ln in wlines]
+    wmaxw  = max((len(ln) for ln in wlines), default=0)
+    creds  = ["developed by kizzycpt", "(concept by ringmst4r)"]
+    top    = max(0, (rows - len(wlines) - len(creds) - 1) // 2)
+    wx0    = max(0, (cols - wmaxw) // 2)
+
+    sys.stdout.write("\033[48;2;0;0;0m\033[2J")
+    for i, line in enumerate(wlines):
+        sys.stdout.write(f"\033[{top + i + 1};{wx0 + 1}H\033[38;2;255;70;24m" + line)
+    cy0 = top + len(wlines) + 1
+    for j, cred in enumerate(creds):
+        x = max(0, (cols - len(cred)) // 2)
+        sys.stdout.write(f"\033[{cy0 + j + 1};{x + 1}H\033[90m" + cred)
+    sys.stdout.write("\033[0m")
+    sys.stdout.flush()
     time.sleep(1.6)

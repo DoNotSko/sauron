@@ -11,6 +11,7 @@ from variables.ether.ports    import ports
 from variables.nodeinfo.hostname import get_hostname
 from variables.nodeinfo.os    import os_detect
 from variables.utils.dataset  import JsonlWriter
+from variables.utils.interfaces import list_ifaces
 
 try:
     import netifaces
@@ -32,6 +33,7 @@ class NetScan:
         self.writer     = JsonlWriter("netscan")
 
         self.ifaces:      list[str] = []
+        self.iface_infos: list[dict] = []
         self._iface_meta: dict      = {}
         self.selected_iface         = None
         self._scan_base             = None
@@ -57,28 +59,12 @@ class NetScan:
         })
 
     def refresh_interfaces(self):
-        names, meta = [], {}
-        if HAS_NETIFACES:
-            try:
-                for name in netifaces.interfaces():
-                    try:
-                        addrs = netifaces.ifaddresses(name).get(netifaces.AF_INET, [])
-                    except Exception:
-                        continue
-                    for a in addrs:
-                        ip = a.get("addr", "")
-                        if not ip or ip.startswith("127."):
-                            continue
-                        base  = ip.rsplit(".", 1)[0] + "."
-                        label = f"{name}  {ip}"
-                        names.append(label)
-                        meta[label] = {"iface": name, "ip": ip, "base": base}
-                        break
-            except Exception:
-                pass
-        self.ifaces      = names
-        self._iface_meta = meta
-        return names
+        infos = list_ifaces()
+        self.iface_infos = infos
+        self.ifaces      = [d["name"] for d in infos]
+        self._iface_meta = {d["name"]: {"iface": d["name"], "ip": d["ip"], "base": d["base"]}
+                            for d in infos}
+        return self.ifaces
 
     def set_interface(self, choice: str):
         choice              = (choice or "").strip()

@@ -1,3 +1,6 @@
+import json
+
+
 class BaselineManager:
     def __init__(self, baseline, baseline_file):
         self.baseline = baseline
